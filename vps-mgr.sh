@@ -77,6 +77,9 @@ SSH_TG_SERVICE="ssh-tg-monitor"
 SSH_TG_CONF="/etc/ssh-tg-monitor.conf"
 SSH_TG_SCRIPT="/usr/local/bin/ssh-tg-monitor.sh"
 F2B_WHITELIST="/etc/fail2ban/f2b-whitelist.conf"
+F2B_FED_CONF="/etc/vps-mgr-federation.conf"
+F2B_FED_HELPER="/usr/local/lib/vps-mgr-federation.py"
+F2B_FED_REPO="Bud668/vps-fail2ban-state"
 
 
 # ==============================================================================
@@ -523,7 +526,7 @@ _tg_input_tokens() (
     local _resp _bot _gf _bad_field
     local _tty_fd _tty_state="" _pasting=0 _paste_end=0 _auto=0 _burst=0 _cancel=0
     local -a _fields=(Token 'Chat ID' 'SSH 话题' '配额话题' 'DDNS 话题' '更新话题')
-    local _expected=${#_fields[@]}
+    local _expected=${#_fields[@]} _extended=0
     exec {_tty_fd}< /dev/tty || { msg_warn "未读取到终端，未保存 TG 配置"; return 1; }
     if [[ -t $_tty_fd ]]; then
         _tty_state=$(stty -g <&"$_tty_fd") || return 1
@@ -552,7 +555,7 @@ _tg_input_tokens() (
                     _tg_pending_input_empty "$_tty_fd" || true
                     msg_info "已跳过 TG 配置（可后续从菜单 3 配置）"; return 1 ;;
                 *)
-                    if [[ $_vline =~ ^[0-9]+:[A-Za-z0-9_-]+$ || $_vline == \#* ]]; then
+                    if [[ $_vline =~ ^[0-9]+:[A-Za-z0-9_-]+$ || $_vline == \#* || $_vline == FEDERATION ]]; then
                         _first=$_vline; _first_end=$_paste_end; _ask=""
                     else
                         printf '  请输入 Y/N，或直接粘贴 TG 配置\n'; continue
@@ -565,6 +568,8 @@ _tg_input_tokens() (
         printf "  ${C_CYAN}提示: 话题ID = 在 TG 里右键话题「复制链接」，末尾那个数字${C_RESET}\n"
         printf "  ${C_CYAN}      所有机器填同一组 ID 即可共用话题群${C_RESET}\n"
         printf "  ${C_YELLOW}Token 显示星号，群和话题 ID 显示数字；Bot 验证通过后自动保存，无需确认${C_RESET}\n"
+        printf "  要同时加入 SSH 联防，第一行单独写 FEDERATION，六项末尾追加联防话题 ID、仓库 Token、管理员数字 ID（多个用逗号）、角色 node/controller；未使用的旧话题填 -。\n"
+        _fields=(Token 'Chat ID' 'SSH 话题' '配额话题' 'DDNS 话题' '更新话题'); _expected=6; _extended=0
         printf "  整段粘贴 %s 项自动验证，无需补回车；逐行输入按回车，2–%s 项连按两次回车；q 跳过\n>>> \n" "$_expected" "$((_expected - 1))"
         _vals=(); _blank=0; _burst=0; _cancel=0
         while :; do
@@ -574,12 +579,15 @@ _tg_input_tokens() (
                 _vline=$_first; _first=""; _paste_end=$_first_end
             else
                 printf '  %s > ' "${_fields[${#_vals[@]}]:-多余输入}"
-                if ! _tg_read_input_line _vline _pasting _paste_end "$_tty_fd" "$_auto" "$(( ${#_vals[@]} == 0 ))"; then
+                if ! _tg_read_input_line _vline _pasting _paste_end "$_tty_fd" "$_auto" "$(( ${#_vals[@]} == 0 || ( _extended && ${#_vals[@]} == 7 ) ))"; then
                     printf '\n'; msg_warn "输入已结束，未保存 TG 配置"; return 1
                 fi
                 printf '\n'
             fi
             _tg_clean_input_line _vline
+            if [[ $_vline == FEDERATION && ${#_vals[@]} == 0 && $_extended == 0 ]]; then
+                _extended=1; _expected=10; _fields+=('联防话题' '仓库 Token' '管理员 ID' '角色'); continue
+            fi
             [[ ${_vline,,} != q ]] || _cancel=1
             if (( _cancel && ! _pasting )); then printf '\n'; msg_info "已放弃 TG 配置"; return 1; fi
             if [[ -z "$_vline" ]]; then
@@ -591,6 +599,7 @@ _tg_input_tokens() (
             else
                 _blank=0
                 if [[ $_vline != \#* ]]; then
+                    if (( _extended && ${#_vals[@]} >= 2 && ${#_vals[@]} < 6 )) && [[ $_vline == - ]]; then _vline=""; fi
                     _vals+=("$_vline")
                     if (( ${#_vals[@]} <= _expected )); then
                         printf '  已接收 %s/%s 项（%s）\n' "${#_vals[@]}" "$_expected" "${_fields[${#_vals[@]}-1]}"
@@ -613,6 +622,8 @@ _tg_input_tokens() (
         elif [[ ! $_hub =~ ^-?[0-9]+$ ]]; then _bad_field="第 2 行 Chat ID"
         elif [[ ! $_th_ssh =~ ^[0-9]*$ || ! $_th_qt =~ ^[0-9]*$ || ! $_th_dd =~ ^[0-9]*$ || ! $_th_up =~ ^[0-9]*$ ]]; then
             _bad_field="第 3–6 行话题 ID"
+        elif (( _extended )) && ! _federation_fields_valid "${_vals[6]:-}" "${_vals[7]:-}" "${_vals[8]:-}" "${_vals[9]:-}"; then
+            _bad_field="联防话题、仓库 Token、管理员数字 ID 或角色"
         fi
         if [[ -n $_bad_field ]]; then
             printf "  ${C_RED}✗ %s 格式不正确，请从 Token 开始重新粘贴（q 放弃）${C_RESET}\n" "$_bad_field"; continue
@@ -650,6 +661,11 @@ _tg_input_tokens() (
     printf "  ${C_GREEN}✓ 已保存${C_RESET}\n"
     printf "  ${C_CYAN}正在启动各监控服务...${C_RESET}\n"
     _setup_ssh_tg_monitor || { msg_error "TG 配置已保存，但 SSH 监控未就绪"; _failed=1; }
+    if (( _extended )); then
+        _federation_configure "${_vals[6]}" "${_vals[7]}" "${_vals[8]}" "${_vals[9]}" || _failed=1
+    elif [[ -s $F2B_FED_CONF ]] && systemctl is-enabled --quiet vps-mgr-federation-tg.service; then
+        systemctl restart vps-mgr-federation-tg.service || _failed=1
+    fi
     # 先发确认：服务未装时也能立刻验证话题 ID 是否正确
     printf "  ${C_CYAN}正在验证话题群各通道...${C_RESET}\n"
     _tg_notify_configured "$_srv" || _failed=1
@@ -3639,6 +3655,425 @@ _fw_logs_menu() {
 }
 
 # 两列菜单行输出函数：内部直接读取 COLUMNS，不依赖任何外部变量（H-03 修复）
+write_federation_helper() {
+    cat <<'FEDERATION_PY'
+#!/usr/bin/env python3
+import base64
+import fcntl
+import ipaddress
+import json
+import os
+import random
+import re
+import socket
+import sqlite3
+import subprocess
+import time
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from contextlib import closing
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+
+class _NoGithubRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def _github(path, payload=None):
+    repo = os.environ['F2B_REPO']
+    if not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+', repo):
+        raise ValueError('Invalid GitHub repository name')
+    req = Request('https://api.github.com/repos/' + repo + '/' + path, headers={
+        'Authorization': 'Bearer ' + os.environ['F2B_REPO_TOKEN'],
+        'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json',
+        'User-Agent': 'vps-mgr-federation', 'Cache-Control': 'no-cache',
+    }, method='PUT' if payload else 'GET', data=json.dumps(payload).encode() if payload else None)
+    with build_opener(_NoGithubRedirect).open(req, timeout=20) as response:
+        return json.load(response)
+
+
+def _ip(value):
+    if not isinstance(value, str) or '%' in value:
+        raise ValueError('Invalid federation IP')
+    return str(ipaddress.ip_address(value))
+
+
+def _validate_state(state):
+    if state.get('version') != 1 or not isinstance(state.get('records'), dict):
+        raise ValueError('Invalid federation list format')
+    history = state.get('history', {})
+    if not isinstance(history, dict):
+        raise ValueError('Invalid federation history')
+    seen = set()
+    def check(ip, entry):
+        if (_ip(ip) != ip or not re.fullmatch('[0-9a-f]{32}', entry['id'])
+                or entry['id'] in seen or type(entry['at']) is not int or entry['at'] <= 0
+                or type(entry['released_at']) is not int or entry['released_at'] < 0
+                or type(entry['failures']) is not int or entry['failures'] < 1
+                or not isinstance(entry['source'], str) or not isinstance(entry['released_by'], str)):
+            raise ValueError('Invalid federation record')
+        seen.add(entry['id'])
+    for ip, entry in state['records'].items():
+        check(ip, entry)
+    for event, entry in history.items():
+        check(entry['ip'], entry)
+        if event != entry['id'] or not entry['released_at']:
+            raise ValueError('Invalid archived record')
+
+
+def repo_read():
+    obj = _github('contents/bans.json')
+    sha = obj['sha']
+    if not re.fullmatch('[0-9a-f]{40}', sha):
+        raise ValueError('Invalid Git blob identifier')
+    if obj.get('encoding') == 'none':  # Contents API omits inline data above 1 MiB.
+        obj = _github('git/blobs/' + sha)
+    if obj.get('encoding') != 'base64':
+        raise ValueError('Invalid GitHub contents response')
+    state = json.loads(base64.b64decode(obj['content']))
+    _validate_state(state)
+    return state, sha
+
+
+def repo_mutate(mutator):
+    for attempt in range(5):
+        state, sha = repo_read()
+        changed, result = mutator(state)
+        if not changed:
+            return result
+        content = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
+        try:
+            _github('contents/bans.json', {'message': 'Update SSH federation list', 'sha': sha,
+                                           'content': base64.b64encode(content).decode()})
+            return result
+        except HTTPError as err:
+            if err.code != 409 or attempt == 4:
+                raise
+            time.sleep(random.uniform(0.15, 0.5) * (attempt + 1))
+
+
+def release(event_id, actor):
+    def update(state):
+        for ip, record in state['records'].items():
+            if record['id'] == event_id:
+                if record['released_at']:
+                    return False, (False, ip)
+                now = time.time()
+                record.update(released_at=int(now), released_precise=now, released_by=str(actor))
+                return True, (True, ip)
+        archived = state.get('history', {}).get(event_id)
+        return False, (False, archived['ip'] if archived else None)
+    return repo_mutate(update)
+
+
+def _state_dir():
+    folder = Path(os.environ.get('F2B_STATE_DIR', '/var/lib/vps-mgr-federation'))
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
+
+
+def _ticket_db():
+    db = sqlite3.connect(str(_state_dir() / 'tickets.sqlite3'), timeout=10)
+    db.execute('CREATE TABLE IF NOT EXISTS tickets (ip TEXT PRIMARY KEY, at REAL NOT NULL, '
+               'failures INTEGER NOT NULL, event TEXT)')
+    return db
+
+
+def report(ip, failures, timestamp=None):
+    ip, failures = _ip(ip), int(failures)
+    if failures < 1:  # fail2ban-client set sshd banip is a manual ban, not an SSH failure.
+        return
+    stamp = float(timestamp) if timestamp is not None else time.time()
+    if not 0 < stamp < 2**40:
+        raise ValueError('Invalid Fail2Ban ticket time')
+    with closing(_ticket_db()) as db, db:
+        db.execute('INSERT INTO tickets VALUES (?, ?, ?, NULL) ON CONFLICT(ip) DO UPDATE '
+                   'SET at=excluded.at, failures=excluded.failures, event=NULL WHERE excluded.at > tickets.at',
+                   (ip, stamp, failures))
+
+
+def _publish(state, tickets):
+    records = state['records']
+    changed = False
+    bindings = {}
+    source = os.environ.get('F2B_NODE_NAME') or socket.gethostname()
+    # An offline reporter may submit a ticket from before a completed release.
+    last_closed = {ip: rec for ip, rec in records.items() if rec['released_at']}
+    for rec in state.get('history', {}).values():
+        old = last_closed.get(rec['ip'])
+        if not old or rec.get('released_precise', rec['released_at']) > old.get('released_precise', old['released_at']):
+            last_closed[rec['ip']] = rec
+    for ip, at, failures in tickets:
+        rec = records.get(ip)
+        closed = last_closed.get(ip)
+        if closed and at <= closed.get('released_precise', closed['released_at']):
+            event = closed['id']
+        elif rec and not rec['released_at']:
+            event = rec['id']
+        else:
+            if rec:
+                state.setdefault('history', {})[rec['id']] = dict(rec, ip=ip)
+            event = uuid.uuid4().hex
+            records[ip] = dict(id=event, at=int(at), source=source, failures=failures,
+                               released_at=0, released_by='')
+            changed = True
+        bindings[(ip, at)] = event
+    return changed, (state, bindings)
+
+
+def _f2b(*args):
+    return subprocess.check_output(['fail2ban-client', *args], text=True, timeout=30).strip()
+
+
+def _allowed_networks():
+    networks = [ipaddress.ip_network('127.0.0.0/8'), ipaddress.ip_network('::1/128')]
+    path = Path('/etc/fail2ban/f2b-whitelist.conf')
+    if path.exists():
+        for line in path.read_text().splitlines():
+            for part in line.partition('#')[0].split():
+                networks.append(ipaddress.ip_network(part, strict=False))
+    # Explicit banip bypasses the jail's ignoreself check.
+    links = subprocess.check_output(['ip', '-j', 'address', 'show'], text=True, timeout=10)
+    for link in json.loads(links):
+        for addr in link.get('addr_info', []):
+            networks.append(ipaddress.ip_network(addr['local'], strict=False))
+    return networks
+
+
+def _sync_locked(db):
+    tickets = db.execute('SELECT ip,at,failures FROM tickets WHERE event IS NULL').fetchall()
+    state, bindings = repo_mutate(lambda s: _publish(s, tickets)) if tickets else (repo_read()[0], {})
+    with db:
+        for (ip, stamp), event in bindings.items():
+            db.execute('UPDATE tickets SET event=? WHERE ip=? AND at=?', (event, ip, stamp))
+    records = state['records']
+    networks = _allowed_networks()
+    def allowed(ip):
+        addr = ipaddress.ip_address(ip)
+        return any(addr in network for network in networks)
+    wanted = {ip for ip, rec in records.items() if not rec['released_at'] and not allowed(ip)}
+    jail = 'vps-mgr-federation'
+    imported = {_ip(ip) for ip in _f2b('get', jail, 'banip').split()}
+    for verb, ips in [('unbanip', imported - wanted), ('banip', wanted - imported)]:
+        ips = sorted(ips)
+        for i in range(0, len(ips), 64):
+            _f2b('set', jail, verb, *ips[i:i+64])
+
+    closed = {rec['id'] for rec in records.values() if rec['released_at']} | set(state.get('history', {}))
+    to_release = [(ip, stamp, event) for ip, stamp, event in db.execute('SELECT ip,at,event FROM tickets')
+                  if event and (event in closed or allowed(ip))]
+    if to_release:
+        # Only release the original SSH ticket, never a later local/manual ban for the same address.
+        times = {}
+        for line in _f2b('get', 'sshd', 'banip', '--with-time').splitlines():
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != '+':
+                raise ValueError('Cannot determine source SSH ticket time')
+            times[_ip(fields[0])] = ' '.join(fields[1:3])
+        for ip, stamp, event in to_release:
+            if times.get(ip) == time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stamp)):
+                _f2b('set', 'sshd', 'unbanip', ip)
+            with db:
+                db.execute('DELETE FROM tickets WHERE ip=? AND at=? AND event=?', (ip, stamp, event))
+
+
+def sync():
+    with (_state_dir() / 'sync.lock').open('a') as lock, closing(_ticket_db()) as db:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _sync_locked(db)
+
+
+class TelegramError(RuntimeError):
+    def __init__(self, method, code, description, retry_after=0):
+        super().__init__(f'Telegram {method} ({code}): {description}')
+        self.code = code
+        self.description = description.lower()
+        self.retry_after = retry_after
+
+
+def tg_request(token, method, fields):
+    url = f'https://api.telegram.org/bot{token}/{method}'
+    req = urllib.request.Request(url, data=json.dumps(fields).encode(),
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            result = json.loads(exc.read())
+        except (ValueError, UnicodeError):
+            raise TelegramError(method, exc.code, 'HTTP error') from None
+        finally:
+            exc.close()
+    except (OSError, ValueError) as exc:
+        # Request URLs contain the bot token. Never print a transport exception.
+        raise RuntimeError(f'Telegram {method}: {type(exc).__name__}') from None
+    if not result.get('ok'):
+        raise TelegramError(method, result.get('error_code'), result.get('description', 'error'),
+                            result.get('parameters', {}).get('retry_after', 0))
+    return result['result']
+
+
+def tg_text(ip, record):
+    source = ' '.join(record['source'].split())[:128]
+    text = f"🔒 SSH 联防封禁 · {ip}\n来源 {source} · SSH 登录失败 {record['failures']} 次"
+    if record.get('released_at'):
+        text += f"\n🔓 已由 TG 用户 {record['released_by']} 从名单移除，等待各 VPS 同步"
+    return text
+
+
+class FederationTelegram:
+    def __init__(self, db, token, chat, thread, admins):
+        self.db, self.token = db, token
+        self.chat, self.thread, self.admins = chat, thread, admins
+        # A changed bot/chat/topic must get fresh messages and its own cursor.
+        self.scope = f'{token.split(":", 1)[0]}/{chat}/{thread}'
+        db.execute('CREATE TABLE IF NOT EXISTS notices (scope TEXT, event TEXT, msg INTEGER, '
+                   'closed INTEGER, PRIMARY KEY(scope,event))')
+        db.execute('CREATE TABLE IF NOT EXISTS cursors (scope TEXT PRIMARY KEY, pos INTEGER, seen INTEGER)')
+        db.commit()
+
+    def api(self, method, **fields):
+        return tg_request(self.token, method, fields)
+
+    def notify(self, ip, record):
+        event = record['id']
+        closed = bool(record.get('released_at'))
+        entry = self.db.execute('SELECT msg,closed FROM notices WHERE scope=? AND event=?',
+                                (self.scope, event)).fetchone()
+        if entry and bool(entry[1]) == closed:
+            return
+        text = tg_text(ip, record)
+        if entry:
+            try:
+                self.api('editMessageText', chat_id=self.chat, message_id=entry[0], text=text,
+                         reply_markup={'inline_keyboard': []})
+                message_id = entry[0]
+            except TelegramError as exc:
+                if exc.code == 400 and 'message is not modified' in exc.description:
+                    message_id = entry[0]
+                elif exc.code == 400 and ('message to edit not found' in exc.description or
+                                          "message can't be edited" in exc.description):
+                    entry = None
+                else:
+                    raise
+        if not entry:
+            keyboard = [] if closed else [[{'text': '🔓 全网解封', 'callback_data': 'f2b:' + event}]]
+            sent = self.api('sendMessage', chat_id=self.chat, message_thread_id=self.thread,
+                            text=text, reply_markup={'inline_keyboard': keyboard})
+            message_id = sent['message_id']
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO notices VALUES (?,?,?,?)',
+                            (self.scope, event, message_id, closed))
+
+    def answer(self, query, text):
+        try:
+            self.api('answerCallbackQuery', callback_query_id=query['id'], text=text)
+        except TelegramError as exc:
+            if exc.code != 400 or not ('query is too old' in exc.description or
+                                       'query id is invalid' in exc.description):
+                raise
+
+    def callback(self, query):
+        data = query.get('data', '')
+        if not isinstance(data, str) or not data.startswith('f2b:'):
+            return
+        user = query.get('from', {}).get('id')
+        message = query.get('message', {})
+        if (user not in self.admins or message.get('chat', {}).get('id') != self.chat or
+                message.get('message_thread_id') != self.thread):
+            self.answer(query, '仅指定管理员可在联防话题中操作')
+            return
+        event = data[4:]
+        entry = self.db.execute('SELECT msg,closed FROM notices WHERE scope=? AND event=?',
+                                (self.scope, event)).fetchone()
+        if not entry or entry[0] != message.get('message_id') or entry[1]:
+            self.answer(query, '此按钮已失效')
+            return
+        changed, _ = release(event, str(user))
+        # The repository transaction validates the event ID even for repeated callbacks.
+        self.answer(query, '已从名单移除，等待各 VPS 同步' if changed else '此封禁记录已失效')
+        return changed
+
+    def poll(self):
+        previous = self.db.execute('SELECT pos,seen FROM cursors WHERE scope=?', (self.scope,)).fetchone()
+        # Telegram may choose a random update ID after a week without updates.
+        offset = previous[0] if previous and time.time() - previous[1] < 6 * 86400 else 0
+        updates = self.api('getUpdates', offset=offset, limit=50, timeout=3,
+                           allowed_updates=['callback_query'])
+        changed = False
+        for update in updates:
+            if update.get('callback_query'):
+                changed = self.callback(update['callback_query']) or changed
+            with self.db:
+                self.db.execute('INSERT OR REPLACE INTO cursors VALUES (?,?,?)',
+                                (self.scope, update['update_id'] + 1, int(time.time())))
+        return changed
+
+
+def telegram_loop():
+    if os.environ.get('F2B_ROLE') != 'controller':
+        raise RuntimeError('TG 按钮只在 controller 节点启用')
+    token = os.environ['TG_BOT_TOKEN']
+    chat, thread = int(os.environ['TG_CHAT_HUB']), int(os.environ['F2B_TG_THREAD'])
+    admin_ids = set(re.split(r'[,\s]+', os.environ['F2B_TG_ADMINS'].strip()))
+    if (not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or chat >= 0 or thread <= 0 or
+            not all(re.fullmatch(r'[1-9][0-9]*', value) for value in admin_ids)):
+        raise ValueError('联防 TG 配置无效')
+    if tg_request(token, 'getWebhookInfo', {}).get('url'):
+        raise RuntimeError('此 TG 机器人已配置 webhook，无法接收联防按钮回调')
+    directory = _state_dir()
+    with closing(sqlite3.connect(str(directory / 'telegram.sqlite3'))) as db:
+        worker = FederationTelegram(db, token, chat, thread, {int(value) for value in admin_ids})
+        next_scan = 0
+        while True:
+            if time.monotonic() >= next_scan:
+                next_scan = time.monotonic() + 45
+                try:
+                    state, _ = repo_read()
+                    for record in state.get('history', {}).values():
+                        worker.notify(record['ip'], record)
+                    for ip, record in state['records'].items():
+                        worker.notify(ip, record)
+                except TelegramError as exc:
+                    print(str(exc), file=sys.stderr, flush=True)
+                    time.sleep(max(1, exc.retry_after))
+                except Exception as exc:
+                    print(f'联防通知同步失败 ({type(exc).__name__})', file=sys.stderr, flush=True)
+            try:
+                if worker.poll():
+                    next_scan = 0
+            except TelegramError as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                time.sleep(max(5, exc.retry_after))
+            except Exception as exc:
+                print(f'联防按钮处理失败 ({type(exc).__name__})', file=sys.stderr, flush=True)
+                time.sleep(5)
+
+
+def main(args):
+    if len(args) == 4 and args[0] == 'report':
+        report(*args[1:])
+    elif args == ['check']:
+        repo_read()
+    elif args == ['sync']:
+        sync()
+    elif args == ['telegram']:
+        telegram_loop()
+    else:
+        raise SystemExit('Usage: report IP FAILURES TIME | sync | telegram | check')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
+FEDERATION_PY
+}
+
 _f2b_nft_accept() {
     local action=$1 family=4
     [[ $2 == *:* ]] && family=6
@@ -3862,6 +4297,165 @@ send_tg "✅ #SSH监控已启动
 时间: $(TZ=Asia/Shanghai date "+%Y-%m-%d %H:%M:%S")"' || msg_warn "SSH 监控已运行，但启动测试推送失败，请检查 Telegram 配置"
 }
 
+_federation_fields_valid() {
+    [[ $1 =~ ^[1-9][0-9]*$ && $2 =~ ^[A-Za-z0-9_]+$ && $3 =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ &&
+       ( $4 == controller || $4 == node ) ]]
+}
+
+# 使用同目录临时文件，避免守护进程看到半写入的配置或脚本。
+_federation_write() (
+    local target=$1 mode=$2 tmp
+    tmp=$(mktemp "${target}.XXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    cat > "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$target"
+)
+
+_federation_configure() {
+    local topic=$1 token=$2 admins=$3 role=$4
+    _federation_fields_valid "$topic" "$token" "$admins" "$role" || { msg_error "联防输入格式错误"; return 1; }
+    _tg_config_valid || { msg_error "请先配置 TG 群和机器人"; return 1; }
+    command -v python3 >/dev/null || { msg_error "联防需要 python3"; return 1; }
+    mkdir -p /usr/local/lib || return 1
+    write_federation_helper | _federation_write "$F2B_FED_HELPER" 0755 || return 1
+    if ! F2B_REPO="$F2B_FED_REPO" F2B_REPO_TOKEN="$token" python3 "$F2B_FED_HELPER" check; then
+        msg_error "无法读取 $F2B_FED_REPO 的名单，请检查仓库 Token 和网络"; return 1
+    fi
+    {
+        printf 'F2B_REPO=%s\nF2B_REPO_TOKEN=%s\n' "$F2B_FED_REPO" "$token"
+        printf 'F2B_TG_THREAD=%s\nF2B_TG_ADMINS=%s\nF2B_ROLE=%s\n' "$topic" "$admins" "$role"
+    } | _federation_write "$F2B_FED_CONF" 0600 || return 1
+    _federation_install
+}
+
+_federation_verify_jails() {
+    # 部分版本在 reload 返回后才完成挂载。仍缺少动作时重启并检查实际运行状态。
+    local attempt
+    for attempt in 1 2 3 4; do
+        if fail2ban-client get sshd actions | grep -qw vps-mgr-report &&
+            fail2ban-client status vps-mgr-federation >/dev/null; then return 0; fi
+        if (( attempt == 3 )); then systemctl restart fail2ban || return 1; fi
+        sleep 1
+    done
+    return 1
+}
+
+_federation_install() {
+    if [[ ! -s $F2B_FED_CONF ]]; then msg_error "请先通过 TG 配置粘贴 FEDERATION 配置"; return 1; fi
+    local role jail='/etc/fail2ban/jail.d/zz-vps-mgr-federation.local' backup
+    role=$(_tg_cfg_get "$F2B_FED_CONF" F2B_ROLE)
+    [[ $role == node || $role == controller ]] || { msg_error "联防角色配置无效"; return 1; }
+    if ! fail2ban-client status sshd >/dev/null 2>&1; then _install_fail2ban || return 1; fi
+    install -d -m 0700 /var/lib/vps-mgr-federation || return 1
+    touch /var/lib/vps-mgr-federation/empty.log || return 1
+    write_federation_helper | _federation_write "$F2B_FED_HELPER" 0755 || return 1
+    _federation_write /etc/fail2ban/action.d/vps-mgr-report.conf 0644 <<EOF || return 1
+[Definition]
+actionban = /usr/bin/python3 $F2B_FED_HELPER report <ip> <failures> <time>
+norestored = 1
+EOF
+    _federation_write /etc/fail2ban/filter.d/vps-mgr-federation.conf 0644 <<'EOF' || return 1
+[Definition]
+failregex = ^(?!)<HOST>$
+EOF
+    backup=$(mktemp) || return 1
+    if [[ -f $jail ]]; then cp "$jail" "$backup" || { rm -f "$backup"; return 1; }; fi
+    _federation_write "$jail" 0644 <<'EOF' || { rm -f "$backup"; return 1; }
+[sshd]
+action = %(known/action)s
+         vps-mgr-report
+
+[vps-mgr-federation]
+enabled = true
+backend = polling
+logpath = /var/lib/vps-mgr-federation/empty.log
+filter = vps-mgr-federation
+port = %(sshd/port)s
+banaction = %(sshd/banaction)s
+action = %(action_)s
+bantime = -1
+EOF
+    if ! fail2ban-client -t || ! fail2ban-client reload || ! _federation_verify_jails; then
+        if [[ -s $backup ]]; then install -m 0644 "$backup" "$jail"; else rm -f "$jail"; fi
+        rm -f "$backup"; fail2ban-client reload || true; msg_error "联防 jail 加载失败，已恢复原配置"; return 1
+    fi
+    rm -f "$backup"
+    _federation_write /etc/systemd/system/vps-mgr-federation.service 0644 <<EOF || return 1
+[Unit]
+Description=Reconcile the Fail2Ban SSH federation
+After=network-online.target fail2ban.service
+Wants=network-online.target fail2ban.service
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=$F2B_FED_CONF
+ExecStart=/usr/bin/python3 $F2B_FED_HELPER sync
+EOF
+    _federation_write /etc/systemd/system/vps-mgr-federation.timer 0644 <<'EOF' || return 1
+[Unit]
+Description=Refresh the shared Fail2Ban SSH blacklist
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
+EOF
+    _federation_write /etc/systemd/system/vps-mgr-federation-tg.service 0644 <<EOF || return 1
+[Unit]
+Description=Fail2Ban federation Telegram controller
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=$TG_CONF
+EnvironmentFile=$F2B_FED_CONF
+ExecStart=/usr/bin/python3 $F2B_FED_HELPER telegram
+Restart=on-failure
+RestartSec=15s
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload || return 1
+    if [[ $role == controller ]]; then
+        systemctl enable vps-mgr-federation-tg.service --quiet && systemctl restart vps-mgr-federation-tg.service || return 1
+    else
+        systemctl disable --now vps-mgr-federation-tg.service --quiet || return 1
+    fi
+    systemctl enable --now vps-mgr-federation.timer --quiet || return 1
+    systemctl start vps-mgr-federation.service || { msg_error "首次同步失败，定时器将重试。可查看 journalctl -u vps-mgr-federation"; return 1; }
+    msg_success "联防已启用，角色 $role，约每分钟同步一次"
+}
+
+_federation_disable() {
+    local unit
+    for unit in vps-mgr-federation.timer vps-mgr-federation-tg.service; do
+        if [[ -f /etc/systemd/system/$unit ]]; then systemctl disable --now "$unit" || return 1; fi
+    done
+    if [[ -f /etc/systemd/system/vps-mgr-federation.service ]]; then systemctl stop vps-mgr-federation.service || return 1; fi
+    rm -f /etc/fail2ban/jail.d/zz-vps-mgr-federation.local || return 1
+    if systemctl is-active --quiet fail2ban; then fail2ban-client reload || return 1; fi
+    rm -f /etc/fail2ban/action.d/vps-mgr-report.conf /etc/fail2ban/filter.d/vps-mgr-federation.conf \
+        /etc/systemd/system/vps-mgr-federation{.service,.timer,-tg.service} "$F2B_FED_CONF" "$F2B_FED_HELPER" || return 1
+    systemctl daemon-reload && msg_success "本机联防已关闭，已移除凭据，保留本地同步记录"
+}
+
+_federation_menu() {
+    local choice
+    if [[ -s $F2B_FED_CONF ]]; then
+        printf '本机角色 %s，仓库 %s，联防话题 %s\n' "$(_tg_cfg_get "$F2B_FED_CONF" F2B_ROLE)" \
+            "$(_tg_cfg_get "$F2B_FED_CONF" F2B_REPO)" "$(_tg_cfg_get "$F2B_FED_CONF" F2B_TG_THREAD)"
+        systemctl --no-pager list-timers --all vps-mgr-federation.timer || true
+    fi
+    printf '1. 粘贴 TG 和联防配置\n2. 恢复服务并立即同步\n3. 退出本机联防（删除凭据及本机联防 jail）\n0. 返回\n'
+    read -rp '请选择: ' choice < /dev/tty || return 1
+    case $choice in
+        1) _tg_input_tokens "$(_tg_cfg_get "$TG_CONF" SERVER_NAME)" ;;
+        2) _federation_install ;;
+        3) _federation_disable ;;
+    esac
+}
+
 do_ssh_security() {
     while true; do
         clear
@@ -3885,8 +4479,9 @@ do_ssh_security() {
         echo -e "  1. 白名单管理  [${_wl_count} 个 IP]"
         echo -e "  2. 查看封禁 IP 列表"
         echo -e "  3. 安装 / 修复 Fail2Ban 与 SSH 加固"
+        echo -e "  4. 自动联防与 TG 解封"
         echo -e "  0. 返回\n"
-        echo -ne "${BLUE}请选择 [0-3]: ${NC}"; read -r _sec_ch
+        echo -ne "${BLUE}请选择 [0-4]: ${NC}"; read -r _sec_ch
         case "$_sec_ch" in
             1)
                 clear
@@ -3936,6 +4531,10 @@ do_ssh_security() {
                 if ! command -v fail2ban-client &>/dev/null; then
                     echo -e "${RED}Fail2Ban 未安装${NC}"; pause; continue
                 fi
+                if [[ -s $F2B_FED_CONF ]]; then
+                    fail2ban-client status vps-mgr-federation || true
+                    msg_info "联防名单中的 IP 请在 TG 话题点全网解封。此菜单只解除本机 sshd 封禁。"
+                fi
                 fail2ban-client status sshd 2>/dev/null || echo -e "${YELLOW}fail2ban 未运行${NC}"
                 echo
                 echo -ne "${L_PURPLE}输入要解封的 IP (直接回车跳过): ${NC}"; read -r _unban_ip
@@ -3949,6 +4548,7 @@ do_ssh_security() {
                 fi
                 ;;
             3) _install_fail2ban || true; pause ;;
+            4) _federation_menu || true; pause ;;
             0|"") return ;;
             *) continue ;;
         esac

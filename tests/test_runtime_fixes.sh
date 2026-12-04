@@ -186,6 +186,10 @@ _write_tg_conf() {
 _setup_ssh_tg_monitor() { :; }
 _tg_notify_configured() { :; }
 install_quota_services() { :; }
+_federation_configure() {
+    [[ $1 == 42 && $2 == github_pat_pty_secret && $3 == 123,456 && $4 == controller ]] || return 1
+    echo PTY_FEDERATION
+}
 terminal_before=$(stty -g </dev/tty)
 rc=0
 if [[ $2 == init ]]; then
@@ -220,6 +224,8 @@ cases = [('plain', plain + b'\n\n\n', 0), ('no_final_newline', plain, 0),
          ('legacy_framed', b'\x1b[200~' + b'\n'.join(fields[:-1]) + b'\x1b[201~', 0),
          ('manual', fields[0] + b'\n', 0), ('manual_edit', fields[0] + b'\n', 0),
          ('visible_edit', fields[0][:14], 0)]
+extended = b'FEDERATION\n' + plain + b'\n42\ngithub_pat_pty_secret\n123,456\ncontroller'
+cases += [('federation', extended, 0), ('federation_framed', b'\x1b[200~' + extended + b'\x1b[201~', 0)]
 for separator in (b'\n', b'\r', b'\r\n'):
     block = separator.join(fields)
     cases += [('bracketed', b'\x1b[200~' + block + b'\x1b[201~', 0),
@@ -327,7 +333,8 @@ for entry, name, payload, result in entries:
                 output += chunk
         assert sent_at is not None and f'PTY_DONE={result}'.encode() in output, (entry, name, output)
         assert b'PTY_TTY_OK' in output, (entry, name, output)
-        assert b'pty_fake_secret' not in output, output
+        assert b'pty_fake_secret' not in output and b'github_pat_pty_secret' not in output, output
+        assert (b'PTY_FEDERATION' in output) == name.startswith('federation'), output
         assert '确认写入？'.encode() not in output, (entry, name, output)
         prompts = 2 if name.startswith('extra') or name == 'late_extra' else 0 if entry == 'init' and name in ('q', 'Q', 'bracketed_q', 'init_n') else 1
         assert output.count(b'>>> ') == prompts, (entry, name, output)
@@ -338,7 +345,8 @@ for entry, name, payload, result in entries:
             if name in ('minimal', 'legacy', 'legacy_framed'):
                 assert b'PTY_UPDATE=none' in output, (entry, name, output)
             else:
-                assert f'已接收 {field_count}/{field_count} 项'.encode() in output, (entry, name, output)
+                expected_count = 10 if name.startswith('federation') else field_count
+                assert f'已接收 {expected_count}/{expected_count} 项'.encode() in output, (entry, name, output)
                 assert b'PTY_UPDATE=12345678' in output, (entry, name, output)
         if name == 'visible_edit':
             assert edit_stage == 5, (entry, name, output)
