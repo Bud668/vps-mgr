@@ -357,7 +357,9 @@ for entry, name, payload, result in entries:
         os.close(fd)
 print('PASS: real TTY auto-save, init opt-in/skip, masked Token, visible IDs, editing, paste guards and terminal restore')
 
-for entry, interrupt in [(entry, interrupt) for entry in ('config', 'init') for interrupt in (b'\x03', b'\x04')]:
+# Ctrl-C can arrive between printing the prompt and Bash entering its blocking read.
+interrupts = [(entry, key) for entry in ('config', 'init') for key in (b'\x03', b'\x04')]
+for entry, interrupt in interrupts * 4:
     pid, fd = pty.fork()
     if pid == 0:
         os.execvp('bash', ['bash', '--noprofile', '--norc', '-c', code, 'pty-test', sys.argv[1], entry])

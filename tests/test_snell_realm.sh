@@ -9,6 +9,8 @@ source <(sed -e '/^main "\$@"$/d' \
     -e "s|/etc/|$test_dir/etc/|g" -e "s|/opt/proxy-manager|$test_dir/state|g" \
     -e "s|/usr/local/|$test_dir/usr/local/|g" "$repo_dir/vps-mgr.sh")
 mkdir -p "$REALM_CONFIG_DIR" "$SNELL_CONFIG_DIR" "$SBX_ST" "$WORK_DIR"
+mkdir -p "$(dirname "$REALM_SERVICE_FILE")"
+create_realm_service_file
 assert() { "$@" || { printf 'FAIL: %s\n' "$*" >&2; exit 1; }; }
 record() { printf '%s\n' "$*" >> "$test_dir/calls"; }
 log_message() { :; }
@@ -206,3 +208,16 @@ if _process_realm_rule 'NotSnell = snell, 203.0.113.27, 8443, psk=new_key, versi
 fi
 assert test "$before" = "$(sha256sum "$REALM_CONFIG_FILE" "$REALM_META_FILE")"
 printf 'PASS: Realm Snell versions/modes, single/batch exports, legacy metadata, rejection and rollback\n'
+
+# No guessed ports, empty keys or UDP-only links in the TCP forwarding profile.
+for line in 'ss://offline@203.0.113.27' 'ss://offline@203.0.113.27:0' \
+    'hy2://offline@203.0.113.27:443' 'tuic://offline@203.0.113.27:443' \
+    'Broken = snell, 203.0.113.27, 443, version=6' \
+    'Broken = snell, 203.0.113.27, 443, psk="", version=6' \
+    'Broken = snell, 203.0.113.27, 443x, psk=offline'; do
+    reset_realm
+    if _process_realm_rule "$line" >/dev/null 2>&1; then echo "FAIL: malformed rule accepted $line"; exit 1; fi
+    assert test ! -s "$test_dir/calls"
+done
+_process_realm_rule 'ss://offline@[2001:db8::10]:8443#Generic' >/dev/null
+assert jq -e '.endpoints[0].remote == "[2001:db8::10]:8443"' "$REALM_CONFIG_FILE"

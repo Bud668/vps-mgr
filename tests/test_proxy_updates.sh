@@ -9,6 +9,9 @@ source <(sed -e '/^main "\$@"$/d' -e "s|/etc/|$test_dir/etc/|g" \
     -e "s|/usr/local/|$test_dir/usr/local/|g" -e "s|/opt/proxy-manager|$test_dir/state|g" \
     "$repo_dir/vps-mgr.sh")
 mkdir -p "$WORK_DIR" "$REALM_CONFIG_DIR" "$SBX_ETC" "$(dirname "$SBX_BIN")"
+mkdir -p "$(dirname "$REALM_SERVICE_FILE")" "$SBX_ST"
+create_realm_service_file
+printf '[Service]\nExecStart=%s run -c %s\n' "$SBX_BIN" "$SBX_CONF" > "$test_dir/etc/systemd/system/sing-box.service"
 assert() { "$@" || { printf 'FAIL: %s\n' "$*" >&2; exit 1; }; }
 reject() { if "$@"; then printf 'FAIL: accepted %s\n' "$*" >&2; exit 1; fi; }
 record() { printf '%s\n' "$*" >> "$test_dir/calls"; }
@@ -218,3 +221,6 @@ else
     printf 'SKIP: daily root entry test requires root\n'
 fi
 printf 'PASS: stable proxy checks, version ordering, dedup/retry, locking, daily integration and no proxy mutations\n'
+
+# Exercise the same managed-service boundary through status and menu actions.
+bash "$repo_dir/tests/test_proxy_lifecycle.sh"

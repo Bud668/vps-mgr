@@ -161,6 +161,9 @@ m.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,0)
 m.bind(("::",24076)); m.listen(32)
 c=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
 c.bind(("0.0.0.0",24077)); c.listen(32)
+x=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
+x.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,0)
+x.bind(("::",5201)); x.listen(32)
 time.sleep(50)' &
 server_pid=$!
 (
@@ -178,6 +181,26 @@ s.bind(("2001:db8::2" if v6 else "192.0.2.2",30001))
 s.sendto(b"quota-test",("2001:db8::1" if v6 else "192.0.2.1",int(sys.argv[2])))' "$1" "${2:-24073}"
     sleep 0.1
 }
+# The speed-test timeout must not block an independent SSH or TCPing listener.
+nsenter -t "$peer_pid" -n ip addr add 192.0.2.3/24 dev nft-test1
+nsenter -t "$peer_pid" -n ip -6 addr add 2001:db8::3/64 dev nft-test1 nodad preferred_lft 0
+connect_5201() {
+    nsenter -t "$peer_pid" -n python3 -c 'import socket,sys
+source="2001:db8::3" if ":" in sys.argv[1] else "192.0.2.3"
+try: socket.create_connection((sys.argv[1],5201),timeout=0.5,source_address=(source,0)).close()
+except OSError: sys.exit(1)' "$1"
+}
+if connect_5201 192.0.2.1; then echo "Unexpected speed-test access"; exit 1; fi
+# Repairing an already-running v2.0.7 table only changes its old guard.
+handle=$(nft -sa list chain inet "$FW_TABLE" input | awk '/tcp dport 5201 / {print $NF}')
+nft "replace rule inet $FW_TABLE input handle $handle tcp dport 5201 tcp dport != @test_tcp tcp dport != @tcp_ports counter drop"
+do_init_firewall </dev/null
+for dedicated in ssh_ports tcping_ports; do
+    _fw_element add "$dedicated" 5201
+    assert connect_5201 192.0.2.1
+    assert connect_5201 2001:db8::1
+    _fw_element delete "$dedicated" 5201
+done
 send_packet 4
 read -r bytes4 _ < <(quota_get_port_bytes 24073)
 assert test "$bytes4" -gt 0
@@ -345,6 +368,7 @@ ping_burst
 _fw_test_mode
 # Simulate lost kernel rules/reboot; persisted ACL and paused state survive,
 # temporary ports stay closed, baseline resets without losing accrued traffic.
+sed -i 's/ tcp dport != @ssh_ports tcp dport != @tcping_ports counter drop/ counter drop/' "$FW_CONF"
 nft delete table inet "$FW_TABLE"
 [[ $(_fw_show_status) == *已有保存配置*规则未加载* ]] || exit 1
 fail_enable=1
@@ -356,6 +380,9 @@ do_init_firewall </dev/null
 assert systemctl is-enabled --quiet "$FW_SERVICE.service"
 assert test ! -e "$FW_PENDING"
 ping_burst
+_fw_element add ssh_ports 5201
+assert connect_5201 192.0.2.1
+_fw_element delete ssh_ports 5201
 quota_init
 assert _fw_has_element paused_ports 24073
 [[ $(_fw_show_status) == *已暂停*24073* ]] || exit 1

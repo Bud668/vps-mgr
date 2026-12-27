@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Debian%20%2F%20Ubuntu-blue)
 ![Shell](https://img.shields.io/badge/shell-bash-lightgrey)
-![Version](https://img.shields.io/badge/version-v2.0.7-green)
+![Version](https://img.shields.io/badge/version-v2.0.8-green)
 
-当前正式版：**v2.0.7**。版本改动记录见 [GitHub Releases](https://github.com/Bud668/vps-mgr/releases)，本页介绍功能和使用方法。
+当前正式版：**v2.0.8**。版本改动记录见 [GitHub Releases](https://github.com/Bud668/vps-mgr/releases)，本页介绍功能和使用方法。
 
 ## 功能与特点
 
@@ -57,7 +57,7 @@
 在新系统的 SSH 终端中完整复制下面这一条命令。它会在缺少 curl 时先安装依赖，再下载固定正式版并检查脚本语法：
 
 ~~~bash
-(command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; }) && curl -fL --connect-timeout 10 --max-time 120 https://raw.githubusercontent.com/Bud668/vps-mgr/v2.0.7/vps-mgr.sh -o vps-mgr.sh && bash -n vps-mgr.sh && chmod 700 vps-mgr.sh && ./vps-mgr.sh
+(command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; }) && curl -fL --connect-timeout 10 --max-time 120 https://raw.githubusercontent.com/Bud668/vps-mgr/v2.0.8/vps-mgr.sh -o vps-mgr.sh && bash -n vps-mgr.sh && chmod 700 vps-mgr.sh && ./vps-mgr.sh
 ~~~
 
 安装后保留脚本的原路径，防火墙和定时任务会引用它。以后回到这个目录执行：
@@ -168,6 +168,8 @@ Snell-落地 = snell, exit.example.com, 7177, psk=YOUR_RANDOM_PSK, version=6
 3. 为中转入口选择可访问的本机端口。后期修改规则后，选择 **11：重启 Realm** 应用。
 4. 客户端保留落地节点的协议与密钥，将连接地址、端口改成中转机的公网入口。
 
+菜单 **10** 要求分享链接包含目标端口，Snell 配置包含有效的 PSK。此入口只支持 TCP 转发，会拒绝 Hysteria2 和 TUIC 链接。
+
 菜单 **10** 保存导入节点的协议版本和 V6 模式。已有的旧记录沿用 V5。落地机升到 V6 后，在中转机重新粘贴同一落地地址、端口和 PSK 的新配置行，即可更新导出参数；沿用原中转端口，无需重启 Realm。把更新后的节点行复制到 Surge。
 
 如果使用 Surge 自身的代理链，在落地节点行追加 `underlying-proxy=已有的入口策略名`。[Surge 官方链式代理说明](https://manual.nssurge.com/policies/parameters.html)
@@ -236,7 +238,7 @@ SS 的 **9 → 1 → 5** 更新 CN 地址库，**9 → 1 → 7/8** 添加或查�
 
 ## 流量配额与到期管理
 
-进入 **13 → 1**，选择端口并设置月配额、别名和可选到期日期。适合按节点分配用量，或在供应商流量耗尽前暂停业务。
+进入 **13 → 1**，选择端口并设置月配额、别名和可选到期日期。修改时回车保留原日期，输入 `-` 清除日期。适合按节点分配用量，或在供应商流量耗尽前暂停业务。
 
 - 流量按端口的**入站与出站字节之和**统计，和供应商账单口径可能不同；纯数字额度按 GB 处理，采用 1024 进位。
 - 每 5 分钟巡检，用量达到 75% 提醒，达到限额后通过防火墙暂停端口。此时代理程序仍可能显示“运行中”。
@@ -244,7 +246,7 @@ SS 的 **9 → 1 → 5** 更新 CN 地址库，**9 → 1 → 7/8** 添加或查�
 - 到期日期当天仍有效，超过该日后暂停；**到期过去 7 天且仍因到期暂停，会删除对应节点或 Realm 规则**。
 - 统计有巡检和落盘间隔，突然断电可能丢失少量未落盘用量，不作为精确计费依据。
 
-常用操作：**13 → 3/4** 暂停或恢复，**13 → 5** 立即发送日报，**13 → 6/7** 安装或停止配额定时器。日报默认在服务器本地时间 21:00 发送。
+常用操作：**13 → 3/4** 暂停或恢复，**13 → 5** 立即发送日报，**13 → 6/7** 安装或停止配额定时器。日报默认在服务器本地时间 21:00 发送。手动停用巡检后，保存配额和 Telegram 设置都会保留停用状态。
 
 续期时先修改额度或到期日期，再恢复端口，避免下一次巡检再次暂停。**13 → 2** 删除的是配额管理并撤销暂停，不是删除代理节点；停止巡检也不会自动恢复已经暂停的端口。
 
@@ -338,9 +340,19 @@ sysctl net.ipv4.tcp_congestion_control
 
 输出 bbr 只表示使用 BBR，不足以区分 v1/v3。内核安装失败、GRUB 仍选择旧内核或容器共用宿主内核时，需要处理对应原因；重装代理不会改变运行内核。
 
+### 检测到程序、未托管是什么意思
+
+服务器上可能有其他项目安装的 Realm、Snell 或 sing-box。脚本会核对本机的 systemd 单元及启动命令。未托管的程序会被排除在批量启停、更新提醒、更新和卸载之外。手动改过启动命令的单元也可能显示未托管。
+
+Realm 只剩程序时，菜单 8 提供安装入口。覆盖前请先确认其他服务是否共用该程序。遇到其他项目创建的同名服务，脚本会停止安装。看到服务丢失或配置缺失时，请先备份并检查 `/etc/realm`。若主配置缺失且仍有备份或元数据，脚本会停止安装。核对 `config.json.good` 或其他备份，恢复 `config.json` 后再继续。
+
 ### Realm 修改后为什么没有生效
 
 后期修改规则需要选择 **菜单 11** 重启 Realm。它会中断当前转发连接，主菜单的待重启提示用于提醒这一步。
+
+### SSH 或 TCPing 使用 5201 端口
+
+旧版测速规则可能拦截这两个服务。更新管理脚本后，用 **5 → 1** 修复本脚本已加载的规则并保存。下次开机恢复旧配置时也会处理该规则。
 
 ### 重启后 TCPing 或防火墙没有运行
 

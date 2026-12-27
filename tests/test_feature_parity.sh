@@ -73,6 +73,7 @@ printf 'SERVER_NAME=🇯🇵_MyNode\n' > "$TG_CONF"
 assert test "$(_sbx_name_for "$SBX_ST/ss-24073.env" 192.0.2.1)" = '🇯🇵_MyNode-ss2022-24073'
 
 # Expiry cleanup removes only the selected Realm metadata and warning markers.
+create_realm_service_file
 printf '{"endpoints":[{"listen":"0.0.0.0:24080","remote":"192.0.2.1:80"},{"listen":"0.0.0.0:24081","remote":"192.0.2.1:81"}]}' > "$REALM_CONFIG_FILE"
 printf '{"24080":{"alias":"old"},"24081":{"alias":"keep"}}' > "$REALM_META_FILE"
 printf '24080|old|100|-|0\n24081|keep|100|-|0\n' > "$QUOTA_CONFIG"
@@ -181,6 +182,20 @@ assert test "$(_tg_cfg_get "$TCPING_CONFIG_FILE" PORT)" = 10000
     assert test "$before" = "$(sha256sum "$test_dir/etc/systemd/system/tcping-monitor.service")"
 )
 
+# Even stopped, TCPing and pending proxy configurations reserve their ports.
+(
+    : > "$test_dir/calls"
+    printf 'PORT=10007\n' > "$TCPING_CONFIG_FILE"
+    ss() { :; }
+    if _check_port_available 10007; then echo "FAIL: TCPing reservation lost"; exit 1; fi
+    if _tcping_setup_silent 24081; then echo "FAIL: pending Realm listener reused"; exit 1; fi
+    assert grep -qx PORT=10007 "$TCPING_CONFIG_FILE"
+    touch "$SBX_ST/ss-11001.env" "$SBX_ST/hy2-11002.env"
+    assert test "$(find_available_port 11001)" = 11003
+    unlink "$SBX_ST/ss-11001.env"
+    unlink "$SBX_ST/hy2-11002.env"
+)
+
 # Native fq boot/network hooks and the stable-only daily updater.
 _fw_install_unit
 assert grep -qx 'After=local-fs.target' "$test_dir/etc/systemd/system/$FW_SERVICE.service"
@@ -265,7 +280,28 @@ journalctl() {
 }
 export test_dir
 export -f curl journalctl record
-_setup_ssh_tg_monitor
+# Fail2Ban may already be installed before Telegram is configured.
+(
+    mkdir -p "$test_dir/etc/fail2ban/jail.d" "$test_dir/etc/fail2ban/action.d"
+    touch "$test_dir/etc/fail2ban/action.d/nftables-multiport.conf"
+    get_current_ssh_port() { echo 26680; }
+    _f2b_apply_all_nft() { :; }
+    _harden_sshd() { :; }
+    sleep() { :; }
+    fail2ban-client() { record "f2b $*"; }
+    _install_fail2ban >/dev/null
+    jail="$test_dir/etc/fail2ban/jail.d/sshd.conf"
+    _setup_ssh_tg_monitor
+    assert grep -q '^ *tg-notify$' "$jail"
+    assert grep -q '^f2b reload sshd$' "$test_dir/calls"
+    _setup_ssh_tg_monitor
+    assert test "$(grep -c '^ *tg-notify$' "$jail")" = 1
+    sed -i '/^ *tg-notify$/d' "$jail"
+    before=$(sha256sum "$jail")
+    fail2ban-client() { return 1; }
+    _setup_ssh_tg_monitor
+    assert test "$before" = "$(sha256sum "$jail")"
+)
 bash "$SSH_TG_SCRIPT"
 assert grep -q '#SSH监控已启动' "$test_dir/calls"
 assert grep -q '🇺🇸 #Chi_ATT' "$test_dir/calls"

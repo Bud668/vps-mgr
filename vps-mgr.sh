@@ -17,7 +17,7 @@ readonly SNELL_BETA_VERSION="v6.0.0"
 # SECTION 1: 全局常量
 # ==============================================================================
 
-readonly SCRIPT_VERSION="2.0.7"
+readonly SCRIPT_VERSION="2.0.8"
 readonly SELF_REPO="Bud668/vps-mgr"
 readonly TZ_DEFAULT="Asia/Shanghai"
 readonly WORK_DIR="/opt/proxy-manager"
@@ -459,18 +459,17 @@ _tg_clean_input_line() {
 _tg_read_input_line() {
     local -n _line_ref=$1 _paste_ref=$2 _end_ref=$3
     local _fd=$4 _auto=$5 _masked=$6 _char _escape _rc _view _echo=0 _i
-    local -a _timeout
     [[ ! -t $_fd ]] || _echo=1
     _line_ref=""; _end_ref=0
     while :; do
-        _timeout=()
-        # shortcut: 无粘贴标记时以末项 0.5 秒空闲判定结束；精确边界需终端支持 bracketed paste。
-        if (( _auto && ! _paste_ref )) && [[ -n $_line_ref ]]; then _timeout=(-t 0.5); fi
+        # Ctrl+C 恰落在进入 read 前时，Bash 可能等到下次读完才执行 INT trap。
+        # 定期让出控制权，仅无粘贴标记的末项允许以 0.5 秒空闲结束输入。
         _rc=0
-        IFS= read -rs -N 1 -u "$_fd" "${_timeout[@]}" _char || _rc=$?
+        IFS= read -rs -N 1 -t 0.5 -u "$_fd" _char || _rc=$?
         if (( _rc )); then
-            (( _rc > 128 && ${#_timeout[@]} )) && return 0
-            return 1
+            (( _rc == 142 )) || return 1  # Bash read 超时 (128 + SIGALRM)
+            if (( _auto && ! _paste_ref )) && [[ -n $_line_ref ]]; then return 0; fi
+            continue
         fi
         _view=""
         case $_char in
@@ -653,7 +652,7 @@ _tg_input_tokens() (
     # 先发确认：服务未装时也能立刻验证话题 ID 是否正确
     printf "  ${C_CYAN}正在验证话题群各通道...${C_RESET}\n"
     _tg_notify_configured "$_srv" || _failed=1
-    if [[ -n "$_th_qt" ]] && grep -q '^[0-9]' "$QUOTA_CONFIG" 2>/dev/null; then
+    if [[ -n "$_th_qt" && ! -f $QUOTA_DIR/.timer_disabled ]] && grep -q '^[0-9]' "$QUOTA_CONFIG" 2>/dev/null; then
         install_quota_services || _failed=1
     fi
     return "$_failed"
@@ -1014,6 +1013,9 @@ _set_server_name() {
 
 # Native nftables only: this script owns exactly one inet table.
 readonly FW_TABLE="vps_mgr"
+# 仅迁移本脚本旧版固定的测速保护规则，保留同端口的 SSH 和 TCPing 专用规则。
+readonly FW_OLD_SPEED_DROP="tcp dport 5201 tcp dport != @test_tcp tcp dport != @tcp_ports counter drop"
+readonly FW_SPEED_DROP="tcp dport 5201 tcp dport != @test_tcp tcp dport != @tcp_ports tcp dport != @ssh_ports tcp dport != @tcping_ports counter drop"
 readonly FW_CONF="/etc/nftables.d/vps-mgr.nft"
 readonly FW_PENDING="/run/vps-mgr-firewall.pending"
 readonly FW_LOCK="/run/vps-mgr-state.lock"
@@ -1086,7 +1088,8 @@ _fw_load_config() {
     fi
     # Render paused intent inside the new table, avoiding a create+flush of the
     # same set in one batch (some nft releases crash while evaluating that).
-    awk -v ports="$ports" '
+    awk -v ports="$ports" -v old="$FW_OLD_SPEED_DROP" -v rule="$FW_SPEED_DROP" '
+        $0 ~ "^[ \t]*" old "$" { sub(old, rule) }
         /^[ \t]*set paused_ports \{/ {
             print; print "\t\ttype inet_service"
             if (ports != "") print "\t\telements = { " ports " }"
@@ -1186,7 +1189,7 @@ table inet $FW_TABLE {
         meta l4proto { tcp, udp } th dport @cn_ports ip6 saddr @cn6 counter drop
         counter jump socks_acl
         counter jump quota_in
-        tcp dport 5201 tcp dport != @test_tcp tcp dport != @tcp_ports counter drop
+        $FW_SPEED_DROP
         udp dport 5201 udp dport != @test_udp udp dport != @udp_ports counter drop
         ct state established,related counter accept
         tcp dport @ssh_ports ct state new update @ssh_rate4 { ip saddr timeout 1m limit rate over 15/minute burst 15 packets } counter jump ssh_brute
@@ -1951,6 +1954,11 @@ try: ipaddress.ip_network(sys.argv[1], strict=False)
 except ValueError: sys.exit(1)' "$1" 2>/dev/null
 }
 
+_default_interface() {
+    ip route show default 2>/dev/null |
+        awk '$1=="default" {for (i=2; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true
+}
+
 get_current_ssh_port() {
     local ports main_pids
     main_pids=$(systemctl show --property=MainPID --value ssh.service sshd.service 2>/dev/null || true)
@@ -2023,6 +2031,12 @@ _fw_init_locked() {
     _fw_require || return 1
     if nft list table inet "$FW_TABLE" >/dev/null 2>&1; then
         msg_info "保留现有 nftables 规则，检查保存和开机恢复"
+        local handles handle
+        handles=$(nft -sa list chain inet "$FW_TABLE" input |
+            awk -v old="$FW_OLD_SPEED_DROP" '$0 ~ "^[ \t]*" old " # handle [0-9]+$" {print $NF}') || return 1
+        for handle in $handles; do
+            nft "replace rule inet $FW_TABLE input handle $handle $FW_SPEED_DROP" || return 1
+        done
         _fw_install_unit && _fw_finish_init
         return
     fi
@@ -2189,7 +2203,17 @@ toggle_ipv6() {
 # 仅依据 ss 实际监听状态判断，不受防火墙规则影响
 find_available_port() {
     _valid_port "${1:-9999}" || return 1
-    ss -H -ltun | awk -v start="$((10#${1:-9999}))" '
+    local reserved="" config
+    for config in "$SNELL_CONFIG_DIR"/snell-*.conf "$SBX_ST"/{ss,socks,hy2}-*.env; do
+        [[ -f $config ]] || continue
+        config=${config##*-}
+        reserved+=" ${config%%.*}"
+    done
+    if [[ -f $REALM_CONFIG_FILE ]]; then
+        reserved+=" $(jq -r '[.endpoints[]?.listen | split(":")[-1]] | join(" ")' "$REALM_CONFIG_FILE")" || return 1
+    fi
+    ss -H -ltun | awk -v start="$((10#${1:-9999}))" -v reserved="$reserved" '
+        BEGIN { n=split(reserved,a); for(i=1;i<=n;i++) used[a[i]+0]=1 }
         { n=split($5,a,":"); used[a[n]+0]=1 }
         END { for(p=start;p<=65535;p++) if(!used[p]) {print p; exit} exit 1 }'
 }
@@ -2236,7 +2260,7 @@ _tcping_setup_silent() {
     _valid_port "$monitor_port" || return 1
     monitor_port=$((10#$monitor_port))
     if [[ $monitor_port != "$old_port" || $active == 0 ]] &&
-        ss -H -ltun "sport = :$monitor_port" | grep -q .; then
+        ! _check_port_available "$monitor_port" tcping; then
         msg_error "端口 $monitor_port 已占用，保留原 TCPing 配置"; return 1
     fi
     command -v socat >/dev/null || apt-get install -y -qq socat || return 1
@@ -2419,7 +2443,7 @@ do_check_all() {
     _ck_sysctl() {
         local key=$1 expect=$2 op=${3:-eq} label=${4:-$1}
         local val
-        val=$(sysctl -n "$key" 2>/dev/null)
+        val=$(sysctl -n "$key" 2>/dev/null) || val=""
         if [ -z "$val" ]; then
             _ck_warn "${label}  →  无法读取（模块未加载?）"
             return
@@ -2447,7 +2471,7 @@ do_check_all() {
             # 同时验证配置文件内容 + 内核实际值，两者都对才算通过
             local key=$1 expect=$2 op=${3:-eq} label=${4:-$1}
             local live file_val hit_live=0 hit_file=0
-            live=$(sysctl -n "$key" 2>/dev/null)
+            live=$(sysctl -n "$key" 2>/dev/null) || live=""
             file_val=$(awk -F'=' "/^[[:space:]]*${key//./\\.}[[:space:]]*=/{gsub(/ /,\"\",\$2); print \$2; exit}" "$_sysctl_conf" 2>/dev/null)
 
             # 检查配置文件中是否有此项
@@ -2459,6 +2483,12 @@ do_check_all() {
             if [ -z "$live" ]; then
                 _ck_warn "${label}  →  无法读取内核值（模块未加载?）"
                 return
+            fi
+            # 动态缓冲区上限由带宽和内存决定，比较实际值与本机生成值。
+            if [[ $op == configured ]]; then
+                [[ $file_val =~ ^[1-9][0-9]*$ ]] || { _ck_fail "${label} 配置值无效"; return; }
+                expect=$file_val
+                op=eq
             fi
             case $op in
                 eq) [ "$live" = "$expect"  ] && hit_live=1; [ "$file_val" = "$expect"  ] && hit_file=1 ;;
@@ -2498,8 +2528,8 @@ do_check_all() {
         _ck_pass_file net.ipv4.tcp_fin_timeout     20  le  "FIN 超时(s)"
 
         echo -e "\n${L_BLUE}[ 缓冲区 ]${NC}"
-        _ck_pass_file net.core.rmem_max  8388608  ge  "最大读缓冲"
-        _ck_pass_file net.core.wmem_max  8388608  ge  "最大写缓冲"
+        _ck_pass_file net.core.rmem_max  -  configured  "最大读缓冲"
+        _ck_pass_file net.core.wmem_max  -  configured  "最大写缓冲"
 
         echo -e "\n${L_BLUE}[ Conntrack ]${NC}"
         local _expected_ct
@@ -2539,7 +2569,7 @@ do_check_all() {
     # ── 6.5. tc qdisc ─────────────────────────────────────
     echo -e "\n${L_BLUE}[ tc qdisc ]${NC}"
     local _def_if_ck _qdisc_info
-    _def_if_ck=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    _def_if_ck=$(_default_interface)
     if [ -n "$_def_if_ck" ] && command -v tc >/dev/null 2>&1; then
         _qdisc_info=$(tc qdisc show dev "$_def_if_ck" 2>/dev/null || true)
         if echo "$_qdisc_info" | grep -q '^qdisc fq '; then
@@ -2617,7 +2647,7 @@ do_check_all() {
         _ck_warn "resolv.conf 是符号链接，chattr +i 无效（请运行选项 1 重新初始化）"
     else
         local _res_attrs
-        _res_attrs=$(lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}')
+        _res_attrs=$(lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}') || _res_attrs=""
         if echo "$_res_attrs" | grep -q "i"; then
             _ck_pass "resolv.conf 已锁定（chattr +i）"
         else
@@ -2651,7 +2681,7 @@ do_check_all() {
     # ── 12. 代理服务 ─────────────────────────────────────
     echo -e "\n${L_BLUE}[ 代理服务 ]${NC}"
     local _proxy_found=0
-    if [ -f "/usr/local/bin/snell-server" ]; then
+    if _proxy_ready snell; then
         _proxy_found=1
         if systemctl list-units --type=service --state=active 'snell@*' --no-legend 2>/dev/null | grep -q 'snell@'; then
             _ck_pass "Snell 运行中"
@@ -2659,7 +2689,7 @@ do_check_all() {
             _ck_warn "Snell 已安装但未运行"
         fi
     fi
-    if [ -x "/usr/local/bin/sing-box" ]; then
+    if _proxy_ready sing-box; then
         _proxy_found=1
         if systemctl is-active --quiet sing-box 2>/dev/null; then
             _ck_pass "sing-box 运行中"
@@ -2667,7 +2697,7 @@ do_check_all() {
             _ck_warn "sing-box 已安装但未运行"
         fi
     fi
-    if [ -f "/usr/local/bin/realm" ]; then
+    if _proxy_ready realm; then
         _proxy_found=1
         if systemctl is-active --quiet realm 2>/dev/null; then
             _ck_pass "Realm 运行中"
@@ -2728,7 +2758,7 @@ do_retune_bandwidth() {
     echo -e "${L_BLUE}=== 带宽重调 (sysctl + tc) ===${NC}"
     echo
     local _def_if
-    _def_if=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    _def_if=$(_default_interface)
     local _cur_rmem; _cur_rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
     local _cur_maxrate="?"
     [ -n "$_def_if" ] && _cur_maxrate=$(tc qdisc show dev "$_def_if" 2>/dev/null | grep -oP 'maxrate \K[^ ]+' || echo "?")
@@ -3485,7 +3515,7 @@ EOF
     _net_bw=$bw_mbps; _rmem_mb=$(( _P_RMEM_MAX / 1048576 ))
 
     local _def_if _fq_maxrate
-    _def_if=$(ip route show default | awk '{print $5; exit}')
+    _def_if=$(_default_interface)
     _fq_maxrate=$(_fq_maxrate_mbps "$bw_mbps") || return 1
     if _apply_fq "$_def_if" "$_fq_maxrate" && _persist_fq "$_fq_maxrate"; then
         if (( _sysctl_ok )); then
@@ -3750,6 +3780,27 @@ EOF
     fi
 }
 
+# 先安装 Fail2Ban、后配置 TG 时，只补齐本脚本的标准 sshd 动作。
+_f2b_enable_tg_notify() (
+    local jail=/etc/fail2ban/jail.d/sshd.conf tmp
+    [[ -f $jail && ! -L $jail ]] || return 0
+    grep -Eq '^[[:space:]]+tg-notify[[:space:]]*$' "$jail" && return 0
+    [[ $(head -1 "$jail") == '[sshd]' && $(tail -1 "$jail") == 'action   = %(action_)s' ]] &&
+        grep -Fxq 'backend  = systemd' "$jail" && grep -q '^banaction = nftables' "$jail" &&
+        [[ $(grep -c '^\[' "$jail") == 1 ]] || return 1
+    command -v fail2ban-client >/dev/null || return 1
+    tmp=$(mktemp -d /etc/fail2ban/jail.d/.notify.XXXXXX) || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    cp -p "$jail" "$tmp/old" && cp -p "$jail" "$tmp/new" &&
+        printf '           tg-notify\n' >> "$tmp/new" && mv -fT "$tmp/new" "$jail" || return 1
+    if fail2ban-client -t >/dev/null &&
+        { ! systemctl is-active --quiet fail2ban || fail2ban-client reload sshd >/dev/null; }; then
+        return 0
+    fi
+    mv -fT "$tmp/old" "$jail" || { trap - EXIT; msg_error "Fail2Ban 配置恢复失败，备份在 $tmp/old"; }
+    return 1
+)
+
 _setup_ssh_tg_monitor() {
     _tg_config_valid ||
         { msg_error "请先配置 Telegram"; return 1; }
@@ -3854,6 +3905,7 @@ EOF
         systemctl restart "$SSH_TG_SERVICE" || return 1
     systemctl is-active --quiet "$SSH_TG_SERVICE" && systemctl is-enabled --quiet "$SSH_TG_SERVICE" || return 1
     msg_success "SSH 通知已启用（独立低权限用户、双栈来源地址）"
+    _f2b_enable_tg_notify || msg_warn "Fail2Ban 通知未自动启用，请检查 sshd jail 和菜单 2 → 3"
     # 在监听已经启动后测试推送；Telegram 超时不会延迟开始读取 SSH 日志。
     bash -c 'source /usr/local/lib/vps-mgr-notify.sh
 send_tg "✅ #SSH监控已启动
@@ -4001,7 +4053,7 @@ sys_maintenance_menu() {
                     echo "TCP/UDP info unavailable (ss missing)"
                 fi
                 echo -e "\n${L_BLUE}[ 流量统计 (主要接口) ]${NC}"
-                local DEF_IF; DEF_IF=$(ip route show default 2>/dev/null | head -1 | awk '{print $5}')
+                local DEF_IF; DEF_IF=$(_default_interface)
                 if [ -n "$DEF_IF" ]; then
                     echo -e "接口: ${GREEN}$DEF_IF${NC}"
                     ip -s link show "$DEF_IF" | awk '/RX:/{getline; print "RX: " $1 " bytes (" $2 " pkts)"} /TX:/{getline; print "TX: " $1 " bytes (" $2 " pkts)"}'
@@ -4364,23 +4416,104 @@ get_installed_version() {
     echo "${ver:-未知}"
 }
 
+# systemd 允许在 drop-in 里单独重置启动命令。资源限制等其它定制不影响归属。
+_proxy_start_overridden() {
+    local file
+    for file in /etc/systemd/system/"$1".d/*.conf /run/systemd/system/"$1".d/*.conf /usr/lib/systemd/system/"$1".d/*.conf; do
+        [[ -f $file ]] || continue
+        grep -Eq '^[[:space:]]*ExecStart[[:space:]]*=' "$file" && return 0
+    done
+    return 1
+}
+
+# 只有本脚本生成的启动命令才表示托管。其它服务也可能使用同一程序或单元名。
+_proxy_managed() {
+    local unit start
+    case $1 in
+        realm) unit=$REALM_SERVICE_FILE; start="ExecStart=\"$REALM_BIN\" -c \"$REALM_CONFIG_FILE\"" ;;
+        snell) unit=$SNELL_SERVICE_FILE; start="ExecStart=\"$SNELL_BIN\" -c \"$SNELL_CONFIG_DIR/snell-%i.conf\"" ;;
+        sing-box) unit="/etc/systemd/system/$SBX_SVC.service"; start="ExecStart=$SBX_BIN run -c $SBX_CONF"
+            [[ -d $SBX_ST ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    [[ -f $unit && ! -L $unit ]] &&
+        [[ $(grep -E '^[[:space:]]*ExecStart[[:space:]]*=' "$unit") == "$start" ]] &&
+        ! _proxy_start_overridden "${unit##*/}"
+}
+
+_proxy_ready() {
+    _proxy_managed "$1" || return 1
+    case $1 in
+        realm) [[ -x $REALM_BIN && -f $REALM_CONFIG_FILE ]] ;;
+        snell) [[ -x $SNELL_BIN ]] ;;
+        sing-box) [[ -x $SBX_BIN ]] ;;
+    esac
+}
+
+# 安装可修复缺失的单元，但不能接管其它安装方式留下的同名单元。
+_proxy_install_allowed() {
+    local service=$1 unit="$1.service" load
+    _proxy_managed "$service" && return 0
+    # systemctl show 需要实例名，不能直接查询空模板名。
+    [[ $service != snell ]] || unit=snell@.service
+    if [[ -e /etc/systemd/system/$unit || -L /etc/systemd/system/$unit ]] || _proxy_start_overridden "$unit" ||
+        ! load=$(systemctl show -p LoadState --value "${unit/@./@1.}" 2>/dev/null) || [[ $load != not-found ]]; then
+        msg_error "无法确认 $unit 可用，请先检查同名服务，未覆盖现有文件"
+        return 1
+    fi
+}
+
+_proxy_has_state() {
+    case $1 in
+        realm) [[ -f $REALM_META_FILE || -f $REALM_CONFIG_FILE.good ]] ;;
+        snell) [[ -f $SNELL_VERSION_FILE ]] || compgen -G "$SNELL_CONFIG_DIR/snell-[0-9]*.conf" >/dev/null ;;
+        sing-box) [[ -d $SBX_ST ]] ;;
+        *) return 1 ;;
+    esac
+}
+
 check_service_status() {
     local service_name=$1
     local bin_path=$2
 
-    if [[ ! -f "$bin_path" ]]; then
-        printf '%b' "${C_RED}未安装${C_RESET}"
+    if [[ ! -x $bin_path || ! -f $bin_path ]]; then
+        if _proxy_managed "$service_name"; then
+            printf '%b' "${C_YELLOW}已托管 (程序缺失或不可执行)${C_RESET}"
+        else
+            printf '%b' "${C_RED}未安装${C_RESET}"
+        fi
         return
     fi
 
+    local unit="$service_name.service" load
+    [[ $service_name != snell ]] || unit=snell@.service
+    if ! _proxy_managed "$service_name"; then
+        if ! _proxy_has_state "$service_name"; then
+            printf '%b' "${C_YELLOW}检测到程序 (未托管)${C_RESET}"
+        elif ! load=$(systemctl show -p LoadState --value "${unit/@./@1.}" 2>/dev/null) || [[ -z $load ]]; then
+            printf '%b' "${C_YELLOW}服务状态查询失败${C_RESET}"
+        elif [[ $load == not-found ]]; then
+            printf '%b' "${C_YELLOW}已安装 (服务丢失)${C_RESET}"
+        else
+            printf '%b' "${C_YELLOW}同名服务未托管${C_RESET}"
+        fi
+        return
+    fi
+    if ! systemctl cat "$unit" &>/dev/null; then
+        printf '%b' "${C_YELLOW}服务状态查询失败${C_RESET}"
+        return
+    fi
+    if [[ $service_name == realm && ! -f $REALM_CONFIG_FILE ]]; then
+        printf '%b' "${C_YELLOW}已安装 (配置缺失)${C_RESET}"
+        return
+    fi
     # Snell 使用模板服务 snell@.service，每个节点是独立实例
     if [[ "$service_name" == "snell" ]]; then
-        if ! systemctl cat "snell@.service" &>/dev/null; then
-            printf '%b' "${C_YELLOW}已安装 (模板服务丢失)${C_RESET}"
+        local active_cnt
+        if ! active_cnt=$(systemctl list-units --type=service --state=active 'snell@*' --no-legend 2>/dev/null | awk '/snell@/{n++} END{print n+0}'); then
+            printf '%b' "${C_YELLOW}服务状态查询失败${C_RESET}"
             return
         fi
-        local active_cnt
-        active_cnt=$(systemctl list-units --type=service --state=active 'snell@*' --no-legend 2>/dev/null | grep -c 'snell@' || echo 0)
         if [[ "$active_cnt" -gt 0 ]]; then
             printf '%b' "${C_GREEN}运行中 (${active_cnt} 实例)${C_RESET}"
         else
@@ -4389,10 +4522,6 @@ check_service_status() {
         return
     fi
 
-    if ! systemctl cat "${service_name}.service" &>/dev/null; then
-        printf '%b' "${C_YELLOW}已安装 (服务丢失)${C_RESET}"
-        return
-    fi
     if systemctl is-active --quiet "${service_name}.service"; then
         printf '%b' "${C_GREEN}运行中${C_RESET}"
     elif systemctl is-enabled --quiet "${service_name}.service"; then
@@ -4421,6 +4550,15 @@ _snell_latest_stable() {
     else echo "$SNELL_VERSION_OVERRIDE"; fi
 }
 
+# 菜单、缓存和每日任务统一按版本先后比较，忽略构建信息，正式版高于同版预发布。
+_proxy_newer_release() {
+    local current=${1#v} latest=${2#v}
+    [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ &&
+        $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    current=${current%%+*}
+    dpkg --compare-versions "${current/-/'~'}" lt "$latest"
+}
+
 # 后台空闲检查新版本 (每24小时一次)，结果写入缓存
 check_updates_background() {
     # 如果缓存文件存在且未超期，跳过
@@ -4436,7 +4574,7 @@ check_updates_background() {
 
         # 检查 Snell (从 Surge KB 抓稳定版，无 GitHub API)
         snell_installed=""
-        [[ -f "$SNELL_BIN" ]] && snell_installed=$(get_installed_version snell "$SNELL_BIN")
+        _proxy_ready snell && snell_installed=$(get_installed_version snell "$SNELL_BIN")
         if [[ -n "$snell_installed" && -f "$SNELL_BIN" ]]; then
             snell_latest=$(_snell_latest_stable)
             if _snell_version_valid "$snell_installed" &&
@@ -4445,20 +4583,10 @@ check_updates_background() {
             fi
         fi
 
-        # 检查 Realm 最新版本
-        _realm_latest_file=$(mktemp)
-        trap 'rm -f "$_realm_latest_file"' EXIT
-        if [[ -f "$REALM_BIN" ]]; then
-            curl -s --max-time 10 "https://api.github.com/repos/zhboner/realm/releases/latest" \
-                | jq -r '.tag_name // empty' > "$_realm_latest_file" 2>/dev/null &
-        fi
-        wait
-
-        if [[ -f "$REALM_BIN" ]]; then
-            realm_latest=$(cat "$_realm_latest_file" 2>/dev/null || true)
-            rm -f "$_realm_latest_file"
+        if _proxy_ready realm; then
+            realm_latest=$(get_latest_github_release zhboner/realm) || realm_latest=""
             realm_installed=$(get_installed_version realm "$REALM_BIN")
-            if [[ -n "$realm_latest" && -n "$realm_installed" && "$realm_latest" != "$realm_installed" && "$realm_installed" != "未知" ]]; then
+            if _proxy_newer_release "$realm_installed" "$realm_latest"; then
                 results+="realm:${realm_latest}${NL}"
             fi
         fi
@@ -4472,6 +4600,7 @@ check_updates_background() {
 # 读取缓存，返回某服务的最新版本 (如有)
 get_cached_latest_version() {
     local service_name=$1
+    _proxy_ready "$service_name" || return 0
     if [[ ! -f "$UPDATE_CHECK_CACHE" ]]; then echo ""; return; fi
     local latest installed
     latest=$(grep -m1 "^${service_name}:" "$UPDATE_CHECK_CACHE" 2>/dev/null | cut -d: -f2) || latest=""
@@ -4480,6 +4609,8 @@ get_cached_latest_version() {
         installed=$(get_installed_version snell "$SNELL_BIN")
         _snell_version_valid "$installed" || return 0
         _snell_version_lt "$installed" "$latest" || return 0
+    elif [[ $service_name == realm ]]; then
+        _proxy_newer_release "$(get_installed_version realm "$REALM_BIN")" "$latest" || return 0
     fi
     printf '%s\n' "$latest"
 }
@@ -4498,7 +4629,7 @@ _proxy_updates_notify() (
             realm) bin=$REALM_BIN; repo=zhboner/realm; label=Realm; menu=3 ;;
             sing-box) bin=$SBX_BIN; repo=SagerNet/sing-box; label=sing-box; menu=2 ;;
         esac
-        [[ -x $bin ]] || continue
+        _proxy_ready "$service" || continue
         installed=$(get_installed_version "$service" "$bin")
         current=${installed#v}
         if [[ ! $current =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
@@ -4510,8 +4641,7 @@ _proxy_updates_notify() (
             result=1; continue
         fi
         latest=${tag#v}
-        current=${current%%+*}
-        dpkg --compare-versions "${current/-/'~'}" lt "$latest" || continue
+        _proxy_newer_release "$current" "$latest" || continue
         marker="$WORK_DIR/proxy-update-$service.notice"
         key="$TG_CHAT_ID:$TG_THREAD_ID:$latest"
         [[ ! -f $marker || $(cat "$marker") != "$key" ]] || continue
@@ -4544,6 +4674,7 @@ _proxy_updates_notify() (
 # 更新单个服务
 update_service() {
     local service_name=$1
+    _proxy_ready "$service_name" || { msg_warn "$service_name 未托管或安装不完整，跳过更新"; return 1; }
 
     case "$service_name" in
         snell)
@@ -4621,13 +4752,12 @@ update_service() {
             installed=$(get_installed_version realm "$REALM_BIN")
             msg_step "正在查询 Realm 最新版本..."
             local latest
-            latest=$(curl -s --max-time 15 "https://api.github.com/repos/zhboner/realm/releases/latest" | jq -r '.tag_name // empty' 2>/dev/null || true)
-            if [[ -z "$latest" ]]; then msg_error "无法获取最新版本，请检查网络。"; return; fi
+            latest=$(get_latest_github_release zhboner/realm) || return 1
             printf "  已安装版本: ${C_YELLOW}%s${C_RESET}\n" "$installed"
             printf "  GitHub 最新: ${C_GREEN}%s${C_RESET}\n" "$latest"
-            if [[ "$installed" == "$latest" ]]; then
-                msg_info "Realm 已是最新版本，无需更新。"
-                printf "\n${C_CYAN}按任意键返回...${C_RESET}"; read -rsn1; return
+            if ! _proxy_newer_release "$installed" "$latest"; then
+                msg_info "未确认有更高版本的 Realm，跳过更新。"
+                return 0
             fi
             msg_step "正在更新 Realm ${installed} -> ${latest}..."
             local arch_name="x86_64-unknown-linux-gnu"
@@ -4636,8 +4766,9 @@ update_service() {
             local url="https://github.com/zhboner/realm/releases/download/${latest}/realm-${arch_name}.tar.gz"
             install_service "realm" "$REALM_USER" "$REALM_BIN" "$REALM_CONFIG_DIR" "$url" "tar" "true" || return 1
             # 同步更新 service 文件（含 OOMScoreAdjust/RestartSec/StartLimitIntervalSec）
-            create_realm_service_file
-            systemctl daemon-reload
+            create_realm_service_file && systemctl daemon-reload || {
+                msg_error "Realm 程序已替换，但服务文件更新失败"; return 1;
+            }
             msg_success "Realm 已更新到 ${latest}。"
             rm -f "$UPDATE_CHECK_CACHE"
             ;;
@@ -4649,7 +4780,11 @@ install_service() {
     local service=$1 user=$2 destination=$3 config_dir=$4 url=$5 archive_type=$6 force=${7:-false}
     [[ $url == https://* ]] || { msg_error "下载地址必须使用 HTTPS"; return 1; }
     if [[ -f $destination && $force != true ]]; then
-        local answer; read -rp "$service 已安装，覆盖程序并保留配置？[y/N]: " answer
+        local answer
+        if ! _proxy_managed "$service"; then
+            msg_warn "检测到 $destination，可能由其他服务共用。继续安装会替换此文件并由本脚本管理。"
+        fi
+        read -rp "确认覆盖 $service 程序并保留配置？[y/N]: " answer || return 1
         [[ $answer == y || $answer == Y ]] || return 1
     fi
     local tmp member candidate snell_version=""
@@ -4764,18 +4899,26 @@ _replace_binary() {
 # timeout    : 连接空闲超时 300s，防止僵尸连接耗尽资源
 # udp_timeout: UDP 关联超时 60s
 install_realm() {
+    _proxy_install_allowed realm || return 1
+    if [[ ! -f $REALM_CONFIG_FILE ]] && _proxy_has_state realm; then
+        msg_error "Realm 主配置缺失，已保留备份和元数据。请核对 $REALM_CONFIG_FILE.good 或其他备份，恢复 $REALM_CONFIG_FILE 后再安装"
+        return 1
+    fi
+    if [[ -f $REALM_CONFIG_FILE ]] && ! validate_realm_config "$REALM_CONFIG_FILE"; then
+        msg_error "已有 Realm 配置未通过校验，未更改程序或服务"; return 1
+    fi
     _fw_ensure || return 1
-    if [[ "$SS_ARCH" == "unsupported" ]]; then die "不支持架构"; fi
+    if [[ "$SS_ARCH" == "unsupported" ]]; then msg_error "不支持架构"; return 1; fi
     local arch="$SS_ARCH"
 
     local latest_tag
-    latest_tag=$(get_latest_github_release "zhboner/realm" "v2.7.0")
+    latest_tag=$(get_latest_github_release "zhboner/realm") || return 1
     local arch_name=""
     case "$arch" in
         amd64) arch_name="x86_64-unknown-linux-gnu" ;;
         aarch64) arch_name="aarch64-unknown-linux-gnu" ;; 
         armv7l) arch_name="armv7-unknown-linux-gnueabihf" ;;
-        *) die "不支持 Realm 的当前架构: $arch" ;;
+        *) msg_error "不支持 Realm 的当前架构: $arch"; return 1 ;;
     esac
 
     local url="https://github.com/zhboner/realm/releases/download/${latest_tag}/realm-${arch_name}.tar.gz"
@@ -4791,7 +4934,7 @@ install_realm() {
     # dns.cache_size 512    : 缓存远端 DNS，避免每条连接重复解析（50+ 节点必要）
     # dns.min/max_ttl       : 60-3600s 缓存窗口，max_ttl 1h 避免50+节点高频DNS重解析
     if [[ ! -f "$REALM_CONFIG_FILE" ]]; then
-        cat > "$REALM_CONFIG_FILE" <<'REALM_INIT_EOF'
+        cat > "$REALM_CONFIG_FILE" <<'REALM_INIT_EOF' || return 1
 {
   "log": {"level": "warn"},
   "dns": {
@@ -4808,22 +4951,19 @@ install_realm() {
   "endpoints": []
 }
 REALM_INIT_EOF
-        chown "${REALM_USER}:${REALM_USER}" "$REALM_CONFIG_FILE"
-        chmod 600 "$REALM_CONFIG_FILE"
+        chown "${REALM_USER}:${REALM_USER}" "$REALM_CONFIG_FILE" && chmod 600 "$REALM_CONFIG_FILE" || return 1
     fi
 
     # 初始化元数据文件
     if [[ ! -f "$REALM_META_FILE" ]]; then
-        echo '{}' > "$REALM_META_FILE"
-        chown "${REALM_USER}:${REALM_USER}" "$REALM_META_FILE"
-        chmod 600 "$REALM_META_FILE"
+        echo '{}' > "$REALM_META_FILE" || return 1
+        chown "${REALM_USER}:${REALM_USER}" "$REALM_META_FILE" && chmod 600 "$REALM_META_FILE" || return 1
     fi
 
-    create_realm_service_file
-    
-    systemctl daemon-reload
-    manage_services "enable" "realm"
-    manage_services "start" "realm"
+    create_realm_service_file && systemctl daemon-reload &&
+        manage_services enable realm && manage_services start realm || {
+            msg_error "Realm 服务未就绪，请检查服务文件和 systemd 日志"; return 1
+        }
     msg_success "Realm 安装完成。"
 
     # 安装后引导
@@ -5071,13 +5211,24 @@ manage_realm_menu() {
 }
 
 # 检测失效的 Realm 转发规则并批量删除
+_realm_target_valid() {
+    local host=${1%:*} port=${1##*:}
+    [[ $1 == *:* ]] && _valid_port "$port" || return 1
+    if [[ $host == "["*:*"]" ]]; then
+        [[ $host != */* ]] && validate_ip_cidr "${host:1:${#host}-2}"
+    elif [[ $host =~ ^[0-9.]+$ ]]; then
+        validate_ip_cidr "$host"
+    else
+        [[ $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ ]]
+    fi
+}
+
 check_realm_dead_forwards() {
-    local _dead_strict_was_on=false
-    [[ $- == *e* ]] && _dead_strict_was_on=true
-    set +e
-    set +o pipefail
-    # shellcheck disable=SC2064
-    trap '{ [[ $_dead_strict_was_on == true ]] && set -eo pipefail; }; trap - RETURN' RETURN
+    local probe
+    if command -v nc >/dev/null; then probe=nc
+    elif command -v socat >/dev/null; then probe=socat
+    else msg_error "缺少 nc 或 socat，未检测或删除任何规则"; return 1; fi
+    validate_realm_config "$REALM_CONFIG_FILE" || { msg_error "Realm 配置无效，未执行检测"; return 1; }
 
     clear
     printf "${C_CYAN}=== 检测失效的 Realm 转发规则 ===${C_RESET}\n"
@@ -5100,10 +5251,14 @@ check_realm_dead_forwards() {
         local listen remote
         listen=$(echo "$line" | jq -r '.listen')
         remote=$(echo "$line" | jq -r '.remote')
-        local l_port r_host r_port alias
-        l_port=$(echo "$listen" | cut -d: -f2)
-        r_host=$(echo "$remote" | cut -d: -f1)
-        r_port=$(echo "$remote" | cut -d: -f2)
+        local l_port=${listen##*:} r_host=${remote%:*} r_port=${remote##*:} alias family=TCP
+        if ! _valid_port "$l_port" || ! _realm_target_valid "$remote"; then
+            msg_error "转发地址格式无效，未清理任何规则"; return 1
+        fi
+        if [[ $r_host == "["*"]" ]]; then
+            r_host=${r_host:1:${#r_host}-2}
+            family=TCP6
+        fi
         alias=""
         [[ -f "$REALM_META_FILE" ]] && alias=$(jq -r --arg p "$l_port" '.[$p].alias // empty' "$REALM_META_FILE" 2>/dev/null || true)
         [[ -z "$alias" ]] && alias="${l_port} → ${r_host}:${r_port}"
@@ -5114,10 +5269,10 @@ check_realm_dead_forwards() {
         # 连续探测 3 次(失败间隔 1s)，任一成功即判可达 —— 避免链路瞬时抖动把好落地误判为"失效"。
         local reachable=false _try
         for _try in 1 2 3; do
-            if command -v nc &>/dev/null; then
+            if [[ $probe == nc ]]; then
                 nc -z -w 4 "$r_host" "$r_port" 2>/dev/null && { reachable=true; break; }
             else
-                socat /dev/null "TCP4:${r_host}:${r_port},connect-timeout=4" 2>/dev/null && { reachable=true; break; }
+                socat /dev/null "$family:$remote,connect-timeout=4" 2>/dev/null && { reachable=true; break; }
             fi
             [[ $_try -lt 3 ]] && sleep 1
         done
@@ -5136,7 +5291,7 @@ check_realm_dead_forwards() {
     printf "\n"
 
     if [[ ${#dead_ports[@]} -eq 0 ]]; then
-        msg_success "所有转发规则连採正常，无需清理。"
+        msg_success "所有转发规则连接正常，无需清理。"
         return
     fi
 
@@ -5181,16 +5336,24 @@ _realm_config_stale() {
     [[ -n "$_svc" && "$_cfg" -gt "$_svc" ]]
 }
 
-_realm_safe_restart() {
-    validate_realm_config "$REALM_CONFIG_FILE" || { msg_error "Realm 配置校验失败"; return 1; }
-    local good="$REALM_CONFIG_FILE.good"
-    if manage_services restart realm; then
-        cp -p "$REALM_CONFIG_FILE" "$good" || return 1
+_realm_safe_restart() { _state_locked _realm_apply "${1:-restart}"; }
+_realm_apply() {
+    local action=$1 good="$REALM_CONFIG_FILE.good" tmp
+    _proxy_managed realm || { msg_warn "Realm 未托管"; return 1; }
+    if [[ $action == start ]] && systemctl is-active --quiet realm.service; then
+        msg_info "Realm 已运行，如需应用新配置请使用重启"; return 0
+    fi
+    validate_realm_config "$REALM_CONFIG_FILE" || { msg_error "Realm 配置校验失败，未重启服务"; return 1; }
+    if systemctl "$action" realm.service && sleep 1 && systemctl is-active --quiet realm.service; then
+        tmp=$(mktemp "$good.XXXXXX") && cp -p "$REALM_CONFIG_FILE" "$tmp" && mv -fT "$tmp" "$good" || {
+            rm -f -- "$tmp"; msg_error "Realm 已启动，但保存新备份失败"; return 1
+        }
+        msg_success "Realm 服务运行中"
         return 0
     fi
-    if [[ -f $good ]]; then
-        cp -p "$good" "$REALM_CONFIG_FILE" && manage_services restart realm ||
-            msg_error "Realm 恢复失败，请检查日志"
+    if [[ -f $good ]] && validate_realm_config "$good"; then
+        cp -p "$good" "$REALM_CONFIG_FILE" && systemctl restart realm.service &&
+            sleep 1 && systemctl is-active --quiet realm.service || msg_error "Realm 恢复失败，请检查日志"
     fi
     msg_error "Realm 未能应用新配置"; return 1
 }
@@ -5301,33 +5464,35 @@ _process_realm_rule() {
     local silent_mode="${2:-false}" # true to suppress some success messages during batch
 
     # 提取信息：支持两类输入
-    #   (A) 分享链接 URL(ss:// / hysteria2:// / hy2:// / vless:// / trojan:// / tuic://) → 取 @主机:端口(+#别名)
+    #   (A) 分享链接 URL(ss:// / vless:// / trojan://) → 取 @主机:端口(+#别名)
     #   (B) Surge Snell 配置行(name = snell, host, port, psk=..., listening=...)
-    # Realm 只转发 TCP、协议对其透明，非 Snell 节点(SS/Hy2 等)只需拿到远端 host:port 即可。
-    local remote_host="" remote_port="" psk="" manual_listening_port="" node_alias="" _escaped_host
+    # 此入口只配置 TCP 转发，非 Snell 的 TCP 节点只需提取远端 host:port。
+    local remote_host="" remote_port="" psk="" manual_listening_port="" node_alias=""
     local snell_version=1 snell_mode=default _version_set=0
     if [[ "$raw_config" =~ ^(ss|ssr|vless|vmess|trojan|hysteria2|hy2|tuic)://[^[:space:]]*@ ]]; then
-        # URL 分支：删 scheme → 删 userinfo(贪婪到最后一个@) → 截到 / ? # 之前 = 纯 host:port
-        local _hostport
-        _hostport=$(printf '%s' "$raw_config" | sed -E 's|^[A-Za-z0-9]+://||; s|^.*@||; s|[/?#].*$||')
-        remote_host=$(printf '%s' "$_hostport" | sed -E 's|:[0-9]+$||; s|^\[||; s|\]$||')
-        remote_port=$(printf '%s' "$_hostport" | grep -oE '[0-9]+$' || true)
+        if [[ $raw_config =~ ^(hysteria2|hy2|tuic):// ]]; then
+            msg_error "当前 Realm 管理入口仅支持 TCP 转发，未导入 UDP 节点"; return 1
+        fi
+        local _hostport=${raw_config#*://}
+        _hostport=${_hostport%%[?#]*}
+        _hostport=${_hostport##*@}
+        _hostport=${_hostport%%/*}
+        _realm_target_valid "$_hostport" || { msg_error "分享链接缺少有效的主机或端口"; return 1; }
+        remote_host=${_hostport%:*}
+        remote_port=${_hostport##*:}
+        if [[ $remote_host == "["*"]" ]]; then remote_host=${remote_host:1:${#remote_host}-2}; fi
         node_alias=$(printf '%s' "$raw_config" | grep -oP '#\K.+$' | head -1 || true)
         # 别名含 %XX 时做 URL 解码，保留 emoji/中文
         [[ "$node_alias" == *%* ]] && node_alias=$(printf '%b' "${node_alias//%/\\x}" 2>/dev/null || printf '%s' "$node_alias")
     else
         # Surge Snell 配置行分支
-        remote_host=$(echo "$raw_config" | grep -oP 'snell,\s*\K\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}' | head -n 1 || true)
-        if [[ -z "$remote_host" ]]; then
-            remote_host=$(echo "$raw_config" | grep -oP 'snell,\s*\K[a-zA-Z0-9][-a-zA-Z0-9.]{0,253}' | head -n 1 || true)
+        if [[ ! $raw_config =~ (^|=[[:space:]]*)snell,[[:space:]]*([^,[:space:]]+)[[:space:]]*,[[:space:]]*([0-9]+)[[:space:]]*, ]]; then
+            msg_error "Snell 目标地址或端口格式无效，未添加"; return 1
         fi
-        # 精准匹配 IP 之后紧跟的端口，避免误取 IP 第一段
-        if [[ ! "$remote_host" =~ ^[0-9a-zA-Z._-]+$ ]]; then
-            msg_warn "远端主机格式异常，跳过端口解析: $remote_host"
-            return 1
-        fi
-        _escaped_host=$(echo "$remote_host" | sed 's/\./\\./g; s/\[/\\[/g; s/\]/\\]/g; s/+/\\+/g')
-        remote_port=$(echo "$raw_config" | grep -oP "${_escaped_host},\s*\K\d+" | head -1 || true)
+        remote_host=${BASH_REMATCH[2]}
+        remote_port=${BASH_REMATCH[3]}
+        _realm_target_valid "$remote_host:$remote_port" || { msg_error "Snell 目标地址无效"; return 1; }
+        if [[ $remote_host == "["*"]" ]]; then remote_host=${remote_host:1:${#remote_host}-2}; fi
         local _option _key _value _mode_set=0 _psk_set=0 _listening_set=0
         local -a _snell_options=()
         IFS=, read -ra _snell_options <<< "$raw_config"
@@ -5361,6 +5526,7 @@ _process_realm_rule() {
                 msg_error "Snell 节点包含不完整参数，未添加"; return 1
             fi
         done
+        [[ $psk =~ [^[:space:]] ]] || { msg_error "Snell 缺少 PSK，未添加"; return 1; }
         if (( _mode_set )) && [[ $snell_version != 6 ]]; then
             msg_error "Snell mode 仅支持 version=6，未添加"; return 1
         fi
@@ -5370,7 +5536,7 @@ _process_realm_rule() {
     
     local remote_ip=""
     
-    if [[ "$remote_host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if [[ $remote_host == *:* || $remote_host =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         remote_ip="$remote_host"
     elif [[ -n "$remote_host" ]]; then
         remote_ip=$(getent hosts "$remote_host" 2>/dev/null | awk 'NR==1 {print $1}' || true)
@@ -5495,7 +5661,7 @@ add_realm_forward_advanced() {
         return
     fi
     msg_step "智能添加转发规则（支持多行批量粘贴）"
-    printf "${C_YELLOW}请粘贴落地机节点，支持多行/多协议：Snell 配置行 或 ss:// / hysteria2:// 等分享链接，粘贴完成后回车空行确认:${C_RESET}\n"
+    printf "${C_YELLOW}请粘贴落地机节点，支持多行/多协议：Snell 配置行或 ss:// 等 TCP 分享链接，粘贴完成后回车空行确认:${C_RESET}\n"
 
     local lines=() raw_config config_before config_after
     config_before=$(sha256sum "$REALM_CONFIG_FILE") || return 1
@@ -5543,9 +5709,9 @@ add_realm_forward() {
     printf "${C_CYAN}请输入目标地址 (格式 IP:Port, 例如 1.2.3.4:8080): ${C_RESET}"
     read -r remote_addr
     
-    if [[ ! "$remote_addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]] && [[ ! "$remote_addr" =~ ^\[.*\]:[0-9]+$ ]] && [[ ! "$remote_addr" =~ ^[a-zA-Z0-9.-]+:[0-9]+$ ]]; then
-        msg_error "格式不正确，请确保为 IP:Port 格式。"
-        return
+    if ! _realm_target_valid "$remote_addr"; then
+        msg_error "目标地址无效，请输入主机:端口或 [IPv6]:端口。"
+        return 1
     fi
     
     if jq -e --arg r "$remote_addr" '.endpoints[] | select(.remote == $r)' "$REALM_CONFIG_FILE" >/dev/null 2>&1; then
@@ -5571,7 +5737,7 @@ delete_realm_forward() {
     if [[ $count -eq 0 ]]; then msg_warn "没有规则可删除。"; return; fi
 
     echo "当前规则:"
-    jq -r '.endpoints[] | "\(.listen | split(":")[1]) -> \(.remote)"' "$REALM_CONFIG_FILE" | cat -n
+    jq -r '.endpoints[] | "\(.listen | split(":")[-1]) -> \(.remote)"' "$REALM_CONFIG_FILE" | cat -n
 
     printf "${C_CYAN}请输入要删除的本地端口号, 0 取消: ${C_RESET}"
     read -r deleted_port
@@ -5603,6 +5769,9 @@ delete_realm_forward() {
 _check_port_available() {
     local port=$1 listeners
     _valid_port "$port" || return 1
+    if [[ ${2:-} != tcping && -f $TCPING_CONFIG_FILE && $(_tg_cfg_get "$TCPING_CONFIG_FILE" PORT) == "$port" ]]; then
+        return 1
+    fi
     listeners=$(ss -H -lntu "sport = :$port") || return 1
     [[ -z $listeners ]] || return 1
     [[ ! -e "$SNELL_CONFIG_DIR/snell-$port.conf" ]] || return 1
@@ -5822,6 +5991,11 @@ manage_services() {
 
     local failed=0 service
     for service in "${services_to_manage[@]}"; do
+        if ! _proxy_managed "$service"; then
+            [[ $service_param == all ]] && continue
+            msg_warn "$service 未安装或未托管，跳过操作"
+            return 1
+        fi
         # Snell 使用模板服务，对所有节点实例逐一操作
         if [[ "$service" == "snell" ]]; then
             local _snell_insts=()
@@ -5865,6 +6039,13 @@ manage_services() {
             fi
             continue
         fi
+        if [[ $service == sing-box && $action != stop && ! -s $SBX_CONF ]]; then
+            msg_warn "sing-box 暂无配置，跳过操作"; continue
+        fi
+        if [[ $service == realm && ( $action == start || $action == restart ) ]]; then
+            _realm_safe_restart "$action" || failed=1
+            continue
+        fi
         msg_info "正在 ${action} ${service} 服务..."
         if ! systemctl "$action" "${service}.service"; then
             msg_warn "${action} ${service} 服务失败。"
@@ -5873,7 +6054,6 @@ manage_services() {
             if [[ $action == start || $action == restart ]]; then
                 sleep 1
                 systemctl is-active --quiet "${service}.service" || { failed=1; continue; }
-                [[ $service != realm ]] || cp -p "$REALM_CONFIG_FILE" "$REALM_CONFIG_FILE.good" || failed=1
             fi
             msg_success "${service} 服务已成功 ${action}。"
         fi
@@ -5932,6 +6112,7 @@ edit_config() {
         *) msg_error "无效选项"; return ;;
     esac
     
+    _proxy_managed "$service_name" || { msg_warn "$service_name 未托管，跳过编辑"; return 1; }
     if [[ ! -f "$target_file" ]]; then
         msg_error "配置文件不存在: $target_file"
         return
@@ -5969,7 +6150,7 @@ self_update() {
         echo "[auto-update] 脚本自动更新已关闭（菜单 16 → 7 可手动开启）"
         return 0
     fi
-    self_path=$(realpath "${BASH_SOURCE[0]}")
+    self_path=$(realpath "${BASH_SOURCE[0]}") || return 1
 
     [[ "$_mode" == auto ]] || msg_step "检查脚本更新..."
     latest=$(get_latest_github_release "$SELF_REPO") || return 1
@@ -6013,7 +6194,7 @@ self_update() {
 
     # 与脚本同目录建临时文件，确保后续 mv 是同文件系统内的原子替换
     tmp_file=$(mktemp "${self_path}.XXXXXX") || { msg_error "无法创建临时文件"; return 1; }
-    trap "rm -f '$tmp_file'" RETURN
+    trap 'rm -f -- "$tmp_file"; trap - RETURN' RETURN
 
     if ! curl -fsSL --max-time 60 \
         "https://raw.githubusercontent.com/${SELF_REPO}/v${latest}/vps-mgr.sh" -o "$tmp_file"; then
@@ -6036,8 +6217,9 @@ self_update() {
     cp -p "$self_path" "${self_path}.bak" || {
         msg_error "旧脚本备份失败，已放弃更新，原脚本保持不变"; return 1;
     }
-    chmod +x "$tmp_file"
-    mv "$tmp_file" "$self_path"
+    if ! chmod 700 "$tmp_file" || ! mv -fT "$tmp_file" "$self_path"; then
+        msg_error "管理脚本替换失败，原脚本保持不变"; return 1
+    fi
     trap - RETURN
 
     if [[ "$_mode" == auto ]]; then
@@ -6097,15 +6279,15 @@ _do_update_menu() {
     clear
     printf "${C_BLUE}=== 更新服务 ===${C_RESET}\n\n"
     local _sv _sn _ssv _ssn _rv _rn
-    _sv=$(get_installed_version snell "$SNELL_BIN")
+    _sv="-"; _proxy_ready snell && _sv=$(get_installed_version snell "$SNELL_BIN")
     _sn=$(get_cached_latest_version snell)
-    _ssv=$(get_installed_version sing-box "$SBX_BIN")
+    _ssv="-"; _proxy_ready sing-box && _ssv=$(get_installed_version sing-box "$SBX_BIN")
     _ssn=""
-    _rv=$(get_installed_version realm "$REALM_BIN")
+    _rv="-"; _proxy_ready realm && _rv=$(get_installed_version realm "$REALM_BIN")
     _rn=$(get_cached_latest_version realm)
 
     printf " ${C_GREEN}1.${C_RESET} Snell      "
-    if [[ -f "$SNELL_BIN" ]]; then
+    if _proxy_ready snell; then
         if [[ -n $_sn ]]; then
             printf "  ${C_YELLOW}%s${C_RESET}  →  ${C_GREEN}%s${C_RESET} ${C_RED}[有更新]${C_RESET}\n" "$_sv" "$_sn"
         elif [[ $_sv == v6.* ]]; then
@@ -6114,23 +6296,23 @@ _do_update_menu() {
             printf "  ${C_GREEN}%s${C_RESET}  (未发现稳定版更新)\n" "$_sv"
         fi
     else
-        printf "  ${C_DIM}未安装${C_RESET}\n"
+        printf "  ${C_DIM}未安装或未托管${C_RESET}\n"
     fi
 
     printf " ${C_GREEN}2.${C_RESET} sing-box   "
-    if [[ -x "$SBX_BIN" ]]; then
+    if _proxy_ready sing-box; then
         printf "  ${C_GREEN}%s${C_RESET}  (选择以重新下载最新版)\n" "$_ssv"
     else
-        printf "  ${C_DIM}未安装${C_RESET}\n"
+        printf "  ${C_DIM}未安装或未托管${C_RESET}\n"
     fi
 
     printf " ${C_GREEN}3.${C_RESET} Realm      "
-    if [[ -f "$REALM_BIN" ]]; then
+    if _proxy_ready realm; then
         [[ -n "$_rn" && "$_rn" != "$_rv" ]] \
             && printf "  ${C_YELLOW}%s${C_RESET}  →  ${C_GREEN}%s${C_RESET} ${C_RED}[有更新]${C_RESET}\n" "$_rv" "$_rn" \
-            || printf "  ${C_GREEN}%s${C_RESET}  (已是最新)\n" "$_rv"
+            || printf "  ${C_GREEN}%s${C_RESET}  (未发现正式版更新)\n" "$_rv"
     else
-        printf "  ${C_DIM}未安装${C_RESET}\n"
+        printf "  ${C_DIM}未安装或未托管${C_RESET}\n"
     fi
 
     printf "\n ${C_GREEN}4.${C_RESET} 一键更新全部有更新的服务\n"
@@ -6150,18 +6332,15 @@ _do_update_menu() {
     printf "\n${C_PURPLE}请选择: ${C_RESET}"
     read -r _upd_ch
     case "$_upd_ch" in
-        1) [[ -f "$SNELL_BIN" ]] && update_service "snell" || msg_warn "Snell 未安装" ;;
-        2) [[ -x "$SBX_BIN" ]] && update_service "sing-box" || msg_warn "sing-box 未安装" ;;
-        3) [[ -f "$REALM_BIN" ]] && update_service "realm" || msg_warn "Realm 未安装" ;;
+        1) update_service snell ;;
+        2) update_service sing-box ;;
+        3) update_service realm ;;
         4)
-            local _did=0
-            if [[ -f "$SNELL_BIN" && -n "$_sn" && "$_sn" != "$_sv" ]]; then
-                update_service "snell"; _did=1
-            fi
-            if [[ -f "$REALM_BIN" && -n "$_rn" && "$_rn" != "$_rv" ]]; then
-                update_service "realm"; _did=1
-            fi
-            [[ $_did -eq 0 ]] && printf "${C_GREEN}所有服务均已是最新版本${C_RESET}\n"
+            local failed=0
+            if [[ -n $_sn ]]; then update_service snell || failed=1; fi
+            if [[ -n $_rn ]]; then update_service realm || failed=1; fi
+            if [[ -z $_sn && -z $_rn ]]; then msg_info "未发现可用更新"; fi
+            return "$failed"
             ;;
         5) self_update ;;
         6) if systemctl is-active --quiet vps-mgr-autoupdate.timer 2>/dev/null; then
@@ -6191,9 +6370,19 @@ _do_uninstall_menu() {
     printf " ${C_GREEN}0.${C_RESET} 返回\n"
     printf "\n${C_PURPLE}请选择: ${C_RESET}"
     read -r _unin_ch
+    local service answer
+    case $_unin_ch in
+        1) service=snell ;;
+        2) service=sing-box ;;
+        3) service=realm ;;
+        *) return 0 ;;
+    esac
+    _proxy_managed "$service" || { msg_warn "$service 未托管，跳过卸载"; return 1; }
     case "$_unin_ch" in
         1) uninstall_service "snell" "$SNELL_USER" "$SNELL_BIN" "$SNELL_CONFIG_DIR" "$SNELL_SERVICE_FILE" "" ;;
-        2) sbx_uninstall ;;
+        2) read -rp '确认彻底卸载 sing-box 及全部节点配置吗？[y/N]: ' answer || return 1
+           [[ ${answer,,} == y ]] || return 0
+           sbx_uninstall ;;
         3) uninstall_service "realm" "$REALM_USER" "$REALM_BIN" "$REALM_CONFIG_DIR" "$REALM_SERVICE_FILE" "$REALM_CONFIG_FILE" ;;
         0) return ;;
         *) msg_warn "取消卸载" ;;
@@ -6631,15 +6820,15 @@ _quota_write_config_locked() {
     local newline="${port}|${alias}|${quota_bytes}|${expiry}|${bw_kbps}"
     local tmpfile
     tmpfile=$(mktemp "$QUOTA_DIR/.state.XXXXXX") || return 1
-    trap "rm -f '$tmpfile'" RETURN
-    grep -v "^${port}|" "$QUOTA_CONFIG" > "$tmpfile" 2>/dev/null || true
-    echo "$newline" >> "$tmpfile"
-    mv "$tmpfile" "$QUOTA_CONFIG"
+    if ! awk -F'|' -v p="$port" '$1 != p' "$QUOTA_CONFIG" > "$tmpfile" ||
+        ! printf '%s\n' "$newline" >> "$tmpfile" || ! mv -fT "$tmpfile" "$QUOTA_CONFIG"; then
+        rm -f "$tmpfile"; return 1
+    fi
 }
 
 # Interactive: add or update a port's quota settings
 quota_set_port() {
-    quota_init
+    quota_init || return 1
     printf "\n${C_CYAN}=== 添加/修改端口配额 ===${C_RESET}\n\n"
 
     # ── 自动发现已安装服务的端口 ──────────────────────────────────────
@@ -6672,7 +6861,7 @@ quota_set_port() {
             local _listen _remote _lport _ralias
             _listen=$(jq -r '.listen' <<< "$_line" 2>/dev/null || true)
             _remote=$(jq -r '.remote' <<< "$_line" 2>/dev/null || true)
-            _lport=$(echo "$_listen" | cut -d: -f2)
+            _lport=${_listen##*:}
             [[ "$_lport" =~ ^[0-9]+$ ]] || continue
             _ralias=""
             [[ -f "$REALM_META_FILE" ]] && \
@@ -6761,7 +6950,7 @@ quota_set_port() {
         quota_bytes="${old_quota:-0}"
     fi
 
-    printf "到期日期 (YYYY-MM-DD 或 YYYY-M-D，直接回车=无到期) [${old_expiry:--}]: "; read -r expiry
+    printf "到期日期 (YYYY-MM-DD 或 YYYY-M-D，回车保留，输入 - 清除) [${old_expiry:--}]: "; read -r expiry
     if [[ -z "$expiry" ]]; then
         expiry="${old_expiry:--}"
     fi
@@ -6778,7 +6967,7 @@ quota_set_port() {
         printf "  到期日期:   %s\n" "$expiry"
 
     # Auto-install timers on first use
-    if ! systemctl is-active --quiet quota-check.timer 2>/dev/null; then
+    if [[ ! -f $QUOTA_DIR/.timer_disabled ]] && ! systemctl is-active --quiet quota-check.timer 2>/dev/null; then
         msg_info "首次配置配额，自动安装定时巡检服务..."
         install_quota_services
     fi
@@ -6835,22 +7024,24 @@ _quota_pick_port() {
 
 # 非交互：到期7天自动删除（在 quota_check_all 锁内调用，不重复加锁）
 _quota_auto_delete() {
-    local port=$1 alias=$2 proto tmp node_id
+    local port=$1 alias=$2 proto tmp node_id removed=0
     _valid_port "$port" || return 1
     node_id=$(get_node_id)
     for proto in ss socks hy2; do
         if [[ -f "$SBX_ST/$proto-$port.env" ]]; then
-            _sbx_mutate _sbx_remove_port "$proto" "$port" || return 1
+            _proxy_managed sing-box && _sbx_mutate _sbx_remove_port "$proto" "$port" || return 1
+            removed=1
         fi
     done
     if [[ -f "$SNELL_CONFIG_DIR/snell-$port.conf" ]]; then
-        _snell_remove_port "$port" || return 1
+        _proxy_managed snell && _snell_remove_port "$port" || return 1
+        removed=1
     fi
     if [[ -f "$REALM_CONFIG_FILE" ]] &&
         jq -e --arg p "$port" '.endpoints[]? | select(.listen|endswith(":"+$p))' "$REALM_CONFIG_FILE" >/dev/null; then
-        _realm_remove_ports --restart "$port" || return 1
-    fi
-    if [[ -f "$REALM_META_FILE" ]]; then
+        _proxy_managed realm && _realm_remove_ports --restart "$port" || return 1
+        removed=1
+    elif [[ -f "$REALM_META_FILE" ]] && _proxy_managed realm; then
         tmp=$(mktemp "$REALM_CONFIG_DIR/.metadata.XXXXXX") || return 1
         if ! jq --arg p "$port" 'del(.[$p])' "$REALM_META_FILE" > "$tmp" ||
             ! chown --reference="$REALM_META_FILE" "$tmp" || ! chmod 600 "$tmp" ||
@@ -6858,7 +7049,10 @@ _quota_auto_delete() {
             rm -f "$tmp"; return 1
         fi
     fi
-    close_firewall_port "$port" && _quota_forget "$port" || return 1
+    # 协议专用删除已清理配额和对应的端口，手动配额才使用通用清理。
+    if (( ! removed )); then
+        close_firewall_port "$port" && _quota_forget "$port" || return 1
+    fi
     _quota_tg_notify "🗑️ 端口已删除 $node_id
 #$alias 端口 $port 到期超过 7 天未续期，已删除。"
 }
@@ -7290,8 +7484,8 @@ sbx_render() {
     done
     if [[ -z $ib ]]; then
         rm -f "$tmp"
-        systemctl stop "$SBX_SVC" || return 1
-        rm -f "$SBX_CONF"
+        systemctl disable --now "$SBX_SVC" || return 1
+        rm -f "$SBX_CONF" || return 1
         return 0
     fi
     if ! jq -s '{log:{level:"warn",timestamp:true},inbounds:.,outbounds:[{type:"direct",tag:"direct"}]}' <<< "$ib" > "$tmp"; then
@@ -7332,7 +7526,7 @@ _sbx_mutate() { _state_locked _sbx_mutate_locked "$@"; }
 _sbx_mutate_locked() {
     _fw_restore || return 1
     _sbx_permissions || return 1
-    local tmp was_running=0 f rc=0
+    local tmp was_running=0 was_enabled=0 f rc=0
     tmp=$(mktemp -d) || return 1
     tar -cf "$tmp/state.tar" -C "$SBX_ST" . || { rm -rf "$tmp"; return 1; }
     mkdir "$tmp/quota"
@@ -7345,6 +7539,7 @@ _sbx_mutate_locked() {
     { printf 'delete table inet %s\n' "$FW_TABLE"; nft list table inet "$FW_TABLE"; } > "$tmp/firewall" ||
         { rm -rf "$tmp"; return 1; }
     systemctl is-active --quiet "$SBX_SVC" && was_running=1
+    systemctl is-enabled --quiet "$SBX_SVC" 2>/dev/null && was_enabled=1
     "$@" || rc=$?
     if (( rc )); then
         for f in "$SBX_ST"/ss-*.env "$SBX_ST"/socks-*.env "$SBX_ST"/hy2-*.env \
@@ -7360,6 +7555,11 @@ _sbx_mutate_locked() {
         else rm -f "$SBX_CONF"; fi
         nft -f "$tmp/firewall" && _fw_persist || msg_error "防火墙状态恢复失败"
         _sbx_permissions || msg_error "sing-box 旧配置权限恢复失败"
+        if (( was_enabled )); then
+            systemctl enable "$SBX_SVC" >/dev/null || msg_error "旧服务自启恢复失败"
+        elif systemctl is-enabled --quiet "$SBX_SVC" 2>/dev/null; then
+            systemctl disable "$SBX_SVC" >/dev/null || msg_error "旧服务禁用状态恢复失败"
+        fi
         if (( was_running )); then systemctl restart "$SBX_SVC" || msg_error "旧服务恢复失败"
         else systemctl stop "$SBX_SVC" || true; fi
         msg_error "本次节点/ACL 更改失败，已尝试恢复原配置和规则"
@@ -7400,7 +7600,8 @@ _sbx_show_one() {
             H_OBFS=$(_tg_cfg_get "$f" H_OBFS)
             H_SNI=$(_tg_cfg_get "$f" H_SNI)
             printf "${C_GREEN}hysteria2://%s@%s:%s/?sni=%s&obfs=salamander&obfs-password=%s&insecure=1#%s${C_RESET}\n" \
-                "$H_PW" "$ip" "$H_PORT" "$H_SNI" "$H_OBFS" "$nm"
+                "$(printf %s "$H_PW" | jq -sRr @uri)" "$ip" "$H_PORT" "$(printf %s "$H_SNI" | jq -sRr @uri)" \
+                "$(printf %s "$H_OBFS" | jq -sRr @uri)" "$(printf %s "$nm" | jq -sRr @uri)"
             ;;
     esac
 }
@@ -7470,13 +7671,23 @@ _sbx_del_node_impl() {
 }
 
 # ---- SS 管理子菜单 ----
+_sbx_close_node_port() {
+    local proto=$1 port=$2
+    _fw_element delete cn_ports "$port" || return 1
+    case $proto in
+        socks) _sbx_socks_fw_clear "$port" ;;
+        hy2) _fw_element delete udp_ports "$port" ;;
+        ss) close_firewall_port "$port" ;;
+        *) return 1 ;;
+    esac
+}
+
 _sbx_remove_port() {
     local proto=$1 port=$2
     [[ $proto == ss || $proto == socks || $proto == hy2 ]] && _valid_port "$port" || return 1
     rm -f "$SBX_ST/$proto-$port.env"
     if [[ $proto == hy2 ]]; then rm -f "$SBX_ST/hy2-$port.crt" "$SBX_ST/hy2-$port.key"; fi
-    if [[ $proto == socks ]]; then _sbx_socks_fw_clear "$port" || return 1; fi
-    _fw_element delete cn_ports "$port" && close_firewall_port "$port" || return 1
+    _sbx_close_node_port "$proto" "$port" || return 1
     sbx_render && _quota_forget "$port"
 }
 
@@ -7678,8 +7889,8 @@ _sbx_uninstall_locked() {
     for _f in "$SBX_ST"/ss-*.env "$SBX_ST"/socks-*.env "$SBX_ST"/hy2-*.env; do
         [[ -e "$_f" ]] || continue
         _p=$(basename "$_f"); _p=${_p#*-}; _p=${_p%.env}
-        if [[ "$(basename "$_f")" == socks-* ]]; then _sbx_socks_fw_clear "$_p" || return 1; fi
-        _fw_element delete cn_ports "$_p" && close_firewall_port "$_p" && _quota_forget "$_p" || return 1
+        local name=${_f##*/}
+        _sbx_close_node_port "${name%%-*}" "$_p" && _quota_forget "$_p" || return 1
     done
     if ! _sbx_cn_any; then systemctl disable --now ss-cn-update.timer >/dev/null 2>&1 || true; fi
     rm -rf "$SBX_ETC" "$SBX_ST" || return 1
@@ -7690,7 +7901,13 @@ _sbx_uninstall_locked() {
 
 # ---- sing-box 顶层入口(主菜单 9) ----
 sbx_proxy_menu() {
-    if [[ ! -x "$SBX_BIN" ]]; then
+    if ! _proxy_ready sing-box; then
+        _proxy_install_allowed sing-box || return 0
+        if [[ -x $SBX_BIN || -f $SBX_CONF ]]; then
+            local answer
+            read -rp "发现已有 sing-box 程序或配置，确认交由脚本管理并允许重建配置？[y/N]: " answer || return 0
+            [[ ${answer,,} == y ]] || return 0
+        fi
         sbx_install_core || { pause; return; }
     fi
     while true; do
@@ -7799,7 +8016,7 @@ _sbx_acl_add_impl() {
 }
 
 _quota_save_port() {
-    _quota_write_config "$@" && quota_add_counting_rules "$1"
+    quota_add_counting_rules "$1" && _quota_write_config "$@"
 }
 
 _sbx_save_socks_wl() {
@@ -8195,7 +8412,14 @@ ddns_notify_error() {
 
 # 菜单与 timer 共用锁，避免并发 DNS 更新、重复通知与状态文件覆盖。
 # 先完成 DNS 工作，再尝试通知；Telegram 故障不改变 DNS 更新结果。
-ddns_run_check() (
+ddns_run_check() {
+    local status=0
+    _ddns_check_locked "$@" || status=$?
+    if [[ $1 == true ]]; then pause; fi
+    return "$status"
+}
+
+_ddns_check_locked() (
     local rc=0
     flock -n 8 || { ddns_log "ℹ️ 已有 DDNS 检测运行，跳过本次。"; return 0; }
     _ddns_run_check "$@" || rc=$?
@@ -8222,7 +8446,6 @@ _ddns_run_check() {
         local _err="无法获取本机公网 IP，请检查网络连接。"
         ddns_log "❌ 错误：$_err (连续失败 ${_fc}/${_threshold})"
         if (( _fc >= _threshold )); then ddns_notify_error "$_err (已连续失败 ${_fc} 次)" || true; fi
-        [[ "$_interactive" == "true" ]] && pause
         return 1
     fi
     [[ -f "$_fail_file" ]] && rm -f "$_fail_file"
@@ -8244,10 +8467,11 @@ _ddns_run_check() {
     fi
 
     local _now; _now=$(date +%s)
-    if [[ "$_ip" == "$_c_ip" ]] && (( _now - _last_check < _force_interval )); then
+    if [[ ${2:-} == force ]]; then
+        _c_zone=""; _c_record=""
+    elif [[ "$_ip" == "$_c_ip" ]] && (( _now - _last_check < _force_interval )); then
         ddns_log "🔍 [巡检] IP 无变化: $_ip"
         _ddns_maybe_health "$_interactive" "$_ip"
-        [[ "$_interactive" == "true" ]] && pause
         return 0
     fi
     ddns_log "🔍 [状态变化] Old: ${_c_ip:-None} -> New: $_ip"
@@ -8260,7 +8484,6 @@ _ddns_run_check() {
         if [[ -z "$_zone_id" || "$_zone_id" == "null" ]]; then
             local _err="无法获取 Zone ID。请检查域名配置或 Token 权限。"
             ddns_log "❌ 错误：$_err"; ddns_notify_error "$_err" || true
-            [[ "$_interactive" == "true" ]] && pause
             return 1
         fi
     fi
@@ -8273,7 +8496,6 @@ _ddns_run_check() {
         if [[ -z "$_record_id" || "$_record_id" == "null" ]]; then
             local _err="无法获取 Record ID。请确保 Cloudflare 上已存在该 DNS 记录。"
             ddns_log "❌ 错误：$_err"; ddns_notify_error "$_err" || true
-            [[ "$_interactive" == "true" ]] && pause
             return 1
         fi
     fi
@@ -8308,13 +8530,16 @@ _ddns_run_check() {
         } > "$_cache"
         return 1
     fi
-    [[ "$_interactive" == "true" ]] && pause
     return 0
 }
 
 ddns_install_systemd() {
-    local _self; _self=$(realpath "$0")
-    cat > "$DDNS_SERVICE_FILE" <<EOF
+    local _self
+    _self=$(realpath "$0") || return 1
+    [[ $_self != *$'\n'* && $_self != *'"'* && $_self != *'%'* && $_self != *'$'* && $_self != *'\'* ]] || {
+        msg_error "脚本路径含 systemd 不支持的特殊字符"; return 1
+    }
+    cat > "$DDNS_SERVICE_FILE" <<EOF || return 1
 [Unit]
 Description=Cloudflare DDNS Updater
 After=network-online.target
@@ -8322,11 +8547,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash $_self ddns-run
+ExecStart=/bin/bash "$_self" ddns-run
 StandardOutput=append:$DDNS_LOG_FILE
 StandardError=append:$DDNS_LOG_FILE
 EOF
-    cat > "$DDNS_TIMER_FILE" <<EOF
+    cat > "$DDNS_TIMER_FILE" <<EOF || return 1
 [Unit]
 Description=Cloudflare DDNS Updater Timer
 
@@ -8338,9 +8563,8 @@ AccuracySec=1s
 [Install]
 WantedBy=timers.target
 EOF
-    systemctl daemon-reload
-    systemctl enable "${DDNS_SERVICE_NAME}.timer" 2>/dev/null || true
-    if systemctl restart "${DDNS_SERVICE_NAME}.timer"; then
+    if systemctl daemon-reload && systemctl enable "${DDNS_SERVICE_NAME}.timer" &&
+        systemctl restart "${DDNS_SERVICE_NAME}.timer"; then
         msg_success "systemd timer 已启动 (每 ${DDNS_INTERVAL_SEC} 秒检测一次)"
     else
         msg_error "启动 systemd timer 失败，请检查: journalctl -u ${DDNS_SERVICE_NAME}.timer"
@@ -8349,7 +8573,7 @@ EOF
 }
 
 ddns_stop_service() {
-    systemctl disable --now "${DDNS_SERVICE_NAME}.timer" 2>/dev/null || true
+    systemctl disable --now "${DDNS_SERVICE_NAME}.timer" || { msg_error "DDNS 定时器停用失败"; return 1; }
     msg_success "systemd timer 已停止并禁用。"
 }
 
@@ -8577,7 +8801,7 @@ ddns_menu() {
             msg_warn "配置未完成。"; pause; return
         fi
         printf "\n🚀 正在运行首次检测...\n"
-        ddns_run_check "true"
+        ddns_run_check true force || return 1
         printf "🚀 正在启动 DDNS 服务...\n"
         ddns_install_systemd || pause
     fi
@@ -8589,8 +8813,8 @@ ddns_menu() {
         printf "\n"
         case "$_choice" in
             "") continue ;;
-            1) if ddns_install_systemd; then ddns_run_check "true"; else pause; fi ;;
-            2) printf "🚀 正在强制运行检测...\n"; ddns_run_check "true" ;;
+            1) if ddns_install_systemd; then ddns_run_check true force || true; else pause; fi ;;
+            2) printf "🚀 正在强制运行检测...\n"; ddns_run_check true force || true ;;
             3)
                 [[ -f "$DDNS_LOG_FILE" ]] || touch "$DDNS_LOG_FILE"
                 printf -- "--- 实时日志 (%s) ---\n" "$DDNS_LOG_FILE"
@@ -8609,7 +8833,7 @@ ddns_menu() {
                 fi
                 pause
                 ;;
-            5) ddns_stop_service; pause ;;
+            5) ddns_stop_service || true; pause ;;
             6)
                 local _cc
                 read -rp "⚠️  确认卸载并清除所有 DDNS 配置? [y/N]: " _cc || true
@@ -8657,20 +8881,20 @@ show_menu() {
     realm_status=$(check_service_status realm "$REALM_BIN")
 
     # 版本号 (仅已安装时读取)
-    if [[ -f "$SNELL_BIN" ]]; then
+    if _proxy_ready snell; then
         snell_ver=$(get_installed_version snell "$SNELL_BIN")
         snell_new=$(get_cached_latest_version snell)
     else
         snell_ver="-"; snell_new=""
     fi
-    if [[ -x "$SBX_BIN" ]]; then
+    if _proxy_ready sing-box; then
         ss_ver=$("$SBX_BIN" version 2>/dev/null | grep -oE '[0-9]+\.[0-9.]+' | head -1 || true)
         [[ -z "$ss_ver" ]] && ss_ver="-"
         ss_new=""
     else
         ss_ver="-"; ss_new=""
     fi
-    if [[ -f "$REALM_BIN" ]]; then
+    if _proxy_ready realm; then
         realm_ver=$(get_installed_version realm "$REALM_BIN")
         realm_new=$(get_cached_latest_version realm)
     else
@@ -8725,20 +8949,20 @@ show_menu() {
         printf "   Cloudflare DDNS  : [-]\n"
     fi
     # 代理服务
-    if [[ -f "$SNELL_BIN" ]]; then
+    if [[ -f $SNELL_BIN ]] || _proxy_managed snell; then
         printf "   Snell            : %b  [%b]\n" "$snell_status" "$snell_ver_str"
     else
         printf "   Snell            : [-]\n"
     fi
-    if [[ -x "$SBX_BIN" ]]; then
+    if [[ -f $SBX_BIN ]] || _proxy_managed sing-box; then
         printf "   sing-box 代理     : %b  [%b]\n" "$ss_status" "$ss_ver_str"
-        printf "        节点         : ${C_CYAN}SS:%s SOCKS5:%s Hy2:%s${C_RESET}\n" "$(_sbx_count ss)" "$(_sbx_count socks)" "$(_sbx_count hy2)"
+        [[ $ss_ver == - ]] || printf "        节点         : ${C_CYAN}SS:%s SOCKS5:%s Hy2:%s${C_RESET}\n" "$(_sbx_count ss)" "$(_sbx_count socks)" "$(_sbx_count hy2)"
     else
         printf "   sing-box 代理     : [-]\n"
     fi
-    if [[ -f "$REALM_BIN" ]]; then
+    if [[ -f $REALM_BIN ]] || _proxy_managed realm; then
         printf "   Realm Forwarding : %b  [%b]" "$realm_status" "$realm_ver_str"
-        _realm_config_stale && printf "  ${C_RED}⚠ 配置已改，未重启生效${C_RESET}"
+        [[ $realm_ver != - ]] && _realm_config_stale && printf "  ${C_RED}⚠ 配置已改，未重启生效${C_RESET}"
         printf "\n"
     else
         printf "   Realm Forwarding : [-]\n"
@@ -8777,7 +9001,7 @@ show_menu() {
     else
         printf "   ${C_WHITE}代理连接${C_RESET}  ${C_DIM}0 (TCP)${C_RESET}\n"
     fi
-    if find "$SNELL_CONFIG_DIR" -name "snell-[0-9]*.conf" -type f -print -quit 2>/dev/null | grep -q .; then
+    if [[ $snell_ver != - ]] && find "$SNELL_CONFIG_DIR" -name "snell-[0-9]*.conf" -type f -print -quit 2>/dev/null | grep -q .; then
         local short_suffix
         short_suffix="_$(echo "$SERVER_IP" | cut -d. -f4)"
         local _node_idx=0 s_port s_psk s_mode protocol=${snell_ver#v}
@@ -8799,7 +9023,7 @@ show_menu() {
         fi
     fi
 
-    if _sbx_any ss || _sbx_any socks || _sbx_any hy2; then
+    if _proxy_managed sing-box && { _sbx_any ss || _sbx_any socks || _sbx_any hy2; }; then
         printf "%b\n" "$_CFG_SEP"
         printf "${C_BLUE}:: sing-box 节点配置 ::${C_RESET}\n"
         local _sbf
@@ -8809,14 +9033,14 @@ show_menu() {
         done
     fi
 
-    if [[ -f "$REALM_CONFIG_FILE" ]] && validate_realm_config "$REALM_CONFIG_FILE"; then
+    if _proxy_managed realm && validate_realm_config "$REALM_CONFIG_FILE"; then
          if jq -e '.endpoints | length > 0' "$REALM_CONFIG_FILE" >/dev/null; then
             printf "%b\n" "$_CFG_SEP"
             printf "${C_BLUE}:: Realm 转发配置 (Smart) ::${C_RESET}\n"
             # 读取所有 listen 端口
             jq -r '.endpoints[] | "\(.listen) \(.remote)"' "$REALM_CONFIG_FILE" | while read -r listen remote; do
                 local l_port
-                l_port=$(echo "$listen" | cut -d: -f2)
+                l_port=${listen##*:}
                 local r_addr="$remote"
                 local psk=""
                 local alias=""
@@ -8845,7 +9069,7 @@ show_menu() {
                     # 显示为 Snell 配置格式
                     local final_name
                     local r_ip
-                    r_ip=$(echo "$r_addr" | cut -d: -f1)
+                    r_ip=${r_addr%:*}
 
                     # 对于Realm链式转发，直接显示存储的完整递归别名，不再做任何画蛇添足的处理
                     final_name="${alias}"
@@ -8886,19 +9110,13 @@ show_menu() {
 
 
     local _snell_label _realm_label _ss_label
-    [[ -f "$SNELL_BIN" ]]        && _snell_label="管理 Snell"      || _snell_label="安装 Snell"
-    [[ -f "$REALM_BIN" ]]        && _realm_label="管理 Realm"      || _realm_label="安装 Realm"
-    [[ -x "$SBX_BIN"   ]]        && _ss_label="管理 sing-box"     || _ss_label="安装 sing-box"
+    _proxy_ready snell && _snell_label="管理 Snell"      || _snell_label="安装 Snell"
+    _proxy_ready realm && _realm_label="管理 Realm"      || _realm_label="安装 Realm"
+    _proxy_ready sing-box && _ss_label="管理 sing-box"     || _ss_label="安装 sing-box"
 
     # 更新提示（Snell/Realm 走缓存版本比对；sing-box 通过更新菜单手动检查）
-    local _any_upd_hint="" snell_ver realm_ver
-    snell_ver=$(get_installed_version snell "$SNELL_BIN" 2>/dev/null || true)
-    realm_ver=$(get_installed_version realm "$REALM_BIN" 2>/dev/null || true)
-    local _upd_snell _upd_realm
-    _upd_snell=$(get_cached_latest_version snell 2>/dev/null || true)
-    _upd_realm=$(get_cached_latest_version realm 2>/dev/null || true)
-    { [[ -n "$_upd_snell" && "$_upd_snell" != "$snell_ver" ]] || \
-      [[ -n "$_upd_realm" && "$_upd_realm" != "$realm_ver" ]]; } && \
+    local _any_upd_hint=""
+    [[ -n $snell_new || -n $realm_new ]] && \
         _any_upd_hint=" ${C_RED}[有更新可用]${C_RESET}"
 
     printf "${C_PURPLE}================================================================${C_RESET}\n"
@@ -8923,7 +9141,7 @@ show_menu() {
     if [[ ! -f "$UPDATE_CHECK_CACHE" ]]; then
         printf "${C_YELLOW}  ⏳ 版本检测首次运行中（后台进行），直接回车可刷新菜单查看升级提示${C_RESET}\n"
     fi
-    printf "\n${C_PURPLE}请输入选项 [0-19]: ${C_RESET}"
+    printf "\n${C_PURPLE}请输入选项 [0-18]: ${C_RESET}"
 }
 
 
@@ -8943,17 +9161,19 @@ main_loop() {
             6) sys_maintenance_menu ;;
             # ── 代理服务 ──────────────────────────────────────────
             7)
-                if [[ -f "$SNELL_BIN" ]]; then _snell_manage_menu
-                else install_snell || true; fi
+                if _proxy_ready snell; then _snell_manage_menu
+                else _proxy_install_allowed snell && install_snell || true; fi
                 ;;
             8)
-                if [[ -f "$REALM_BIN" ]]; then manage_realm_menu
+                if _proxy_ready realm; then manage_realm_menu || true
                 else install_realm || true; fi
                 ;;
             9) sbx_proxy_menu ;;
-            10) add_realm_forward_advanced || true ;;
-            11) manage_services "restart" "realm" ;;
-            12) check_realm_dead_forwards || true ;;
+            10) if _proxy_ready realm; then add_realm_forward_advanced || true
+                else msg_warn "请先用菜单 8 安装或修复 Realm"; fi ;;
+            11) manage_services "restart" "realm" || true ;;
+            12) if _proxy_ready realm; then check_realm_dead_forwards || true
+                else msg_warn "请先用菜单 8 安装或修复 Realm"; fi ;;
             13) manage_quota_menu ;;
             14)
                 while true; do
@@ -8993,11 +9213,11 @@ main_loop() {
                     read -r svc_sub
                     printf "\n"
                     case $svc_sub in
-                        1) manage_services "start"   "all"
+                        1) manage_services "start" "all" || true
                            printf "\n${C_GREEN}按任意键返回子菜单...${C_RESET}"; read -rsn1 ;;
-                        2) manage_services "stop"    "all"
+                        2) manage_services "stop" "all" || true
                            printf "\n${C_GREEN}按任意键返回子菜单...${C_RESET}"; read -rsn1 ;;
-                        3) manage_services "restart" "all"
+                        3) manage_services "restart" "all" || true
                            printf "\n${C_GREEN}按任意键返回子菜单...${C_RESET}"; read -rsn1 ;;
                         0|"") break ;;
                         *) msg_warn "无效选项"
@@ -9005,9 +9225,9 @@ main_loop() {
                     esac
                 done
                 ;;
-            16) _do_update_menu ;;
-            17) _do_uninstall_menu ;;
-            18) ddns_menu ;;
+            16) _do_update_menu || true ;;
+            17) _do_uninstall_menu || true ;;
+            18) ddns_menu || true ;;
             0)  cleanup; exit 0 ;;
             "") continue ;;
             *) msg_error "无效选项，请重试。" ;;
@@ -9030,7 +9250,7 @@ main() {
     case "${1:-}" in
         security-update-notify) _security_updates_notify "${2:-completed}"; return ;;
         security-update-reboot) _security_updates_reboot; return ;;
-        apply-fq) _apply_fq "$(ip route show default | awk '{print $5; exit}')" "${2:-}"; return ;;
+        apply-fq) _apply_fq "$(_default_interface)" "${2:-}"; return ;;
         firewall-restore) _fw_ensure; return ;;
         firewall-rollback) _fw_rollback; return ;;
         cn-update) _sbx_cn_update; return ;;

@@ -50,6 +50,7 @@ while IFS='|' read -r current release auto_expected manual_expected candidate an
                     command cp "$@"
                 }
             fi
+            if [[ $expected == replace_fail ]]; then mv() { return 1; }; fi
             result=0
             if [[ $mode == auto ]]; then
                 output=$(self_update auto </dev/null 2>&1) || result=$?
@@ -80,14 +81,19 @@ while IFS='|' read -r current release auto_expected manual_expected candidate an
                     assert test "$result" -ne 0
                     [[ $output == *已放弃更新* || $output == *语法校验失败* ]] || exit 1
                     assert test "$(cat "$test_dir/calls")" = download ;;
+                replace_fail)
+                    assert test "$result" -ne 0
+                    assert cmp -s "$test_dir/current" "$test_dir/original"
+                    assert cmp -s "$test_dir/current.bak" "$test_dir/original"
+                    assert grep -q '替换失败' <<< "$output" ;;
                 backup_fail)
                     assert test "$result" -ne 0
                     assert grep -q '备份失败' <<< "$output"
                     assert test "$(cat "$test_dir/calls")" = download ;;
                 *) exit 1 ;;
             esac
-            if [[ $expected != mismatch && $expected != invalid && $expected != backup_fail ]]; then assert test "$result" -eq 0; fi
-            if [[ $expected != update ]]; then
+            if [[ $expected != mismatch && $expected != invalid && $expected != backup_fail && $expected != replace_fail ]]; then assert test "$result" -eq 0; fi
+            if [[ $expected != update && $expected != replace_fail ]]; then
                 assert cmp -s "$test_dir/current" "$test_dir/original"
                 assert test ! -e "$test_dir/current.bak"
                 if [[ $expected != mismatch && $expected != invalid && $expected != backup_fail ]]; then assert test ! -e "$test_dir/calls"; fi
@@ -131,6 +137,8 @@ done <<'CASES'
 2.0.0|v2.1.0|mismatch|mismatch|2.1.1|
 2.0.0|v2.1.0|invalid|invalid||
 2.0.0|v2.1.0|backup_fail|backup_fail||
+2.0.7|v2.0.8|update|update||
+2.0.7|v2.0.8|replace_fail|replace_fail||
 CASES
 
 # The real menu switch is explicit and persistent, independent of daily reminders.

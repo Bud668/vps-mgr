@@ -228,7 +228,10 @@ if [[ ${1:-} == --netns ]]; then
     ip link add vps-test type dummy
     ip link set vps-test up
     tc qdisc add dev vps-test root handle 1: fq limit 1234 maxrate 100mbit flow_limit 250
-    _apply_fq vps-test "$(_fq_maxrate_mbps 80)"
+    (
+        ip() { echo 'default dev vps-test scope link'; }
+        main apply-fq "$(_fq_maxrate_mbps 80)"
+    )
     tc qdisc show dev vps-test | grep -Eq 'fq 1:.*flow_limit 250p.*maxrate 80Mbit'
     assert_eq 1234 "$(tc -j qdisc show dev vps-test | jq '.[0].options.limit')" 'existing fq options preserved'
     _apply_fq vps-test 120

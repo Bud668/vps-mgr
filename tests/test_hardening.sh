@@ -68,6 +68,8 @@ for proto in ss:55001 socks:55002 hy2:55003; do
     if [[ $proto == ss:* ]]; then
         encoded=$(printf 'aes-128-gcm:%s' "$secret" | base64 -w0)
         assert grep -Fq "$encoded" "$test_dir/show"
+    elif [[ $proto == hy2:* ]]; then
+        python3 -c 'import sys,urllib.parse; assert sys.argv[1] in urllib.parse.unquote(sys.stdin.read())' "$secret" < "$test_dir/show"
     else assert grep -Fq "$secret" "$test_dir/show"; fi
 done
 _sbx_socks_edit_wl_impl <<< 0 > "$test_dir/show"
@@ -231,6 +233,9 @@ assert test ! -f "$DDNS_STATE_DIR/notify-change.json"
     ddns_run_check true
 ) 7>"$DDNS_STATE_DIR/check.lock"
 assert test "$(wc -l < "$test_dir/dns-updates")" = 1
+# Only explicit force refresh bypasses the short path when the address is unchanged.
+ddns_run_check true force
+assert test "$(wc -l < "$test_dir/dns-updates")" = 2
 ddns_notify_health 192.0.2.2
 jq '.day="20000101"' "$DDNS_STATE_DIR/notify-health.json" > "$test_dir/queue"
 mv "$test_dir/queue" "$DDNS_STATE_DIR/notify-health.json"
@@ -246,3 +251,36 @@ TG_BOT_TOKEN=
 ddns_notify_change 192.0.2.2 192.0.2.3
 assert test ! -f "$DDNS_STATE_DIR/notify-change.json"
 echo 'PASS: loopback default, atomic DDNS failures, inert node data, service identity/rollback, notification retry and serialization'
+
+# Interactive output must not hold the timer lock, even after a failed DNS check.
+(
+    ddns_get_ip() { return 1; }
+    pause() { if ! flock -n "$DDNS_STATE_DIR/check.lock" true; then touch "$test_dir/lock-held"; fi; }
+    reject ddns_run_check true
+    assert test ! -e "$test_dir/lock-held"
+)
+(
+    realpath() { echo '/root/VPS tools/vps-mgr.sh'; }
+    systemctl() { [[ $1 != "$fail_action" ]]; }
+    for fail_action in enable daemon-reload restart; do reject ddns_install_systemd; done
+    fail_action=none
+    ddns_install_systemd
+    assert grep -Fxq 'ExecStart=/bin/bash "/root/VPS tools/vps-mgr.sh" ddns-run' "$DDNS_SERVICE_FILE"
+    fail_action=disable
+    reject ddns_stop_service
+)
+
+# A tuned low-memory machine may legitimately use less than 8 MiB.
+(
+    _calc_sysctl_params 512 1000 transit
+    _write_sysctl_conf 1000 512 bbr
+    sysctl() { case $2 in net.core.rmem_max|net.core.wmem_max) echo "$_P_RMEM_MAX" ;; *) return 1 ;; esac; }
+    lsattr() { return 1; }
+    systemctl() { return 1; }
+    nft() { return 1; }
+    ip() { return 1; }
+    do_check_all > "$test_dir/diagnostics" 2>&1
+    assert grep -Fq "最大读缓冲  =  $_P_RMEM_MAX" "$test_dir/diagnostics"
+    reject grep -q '最大读缓冲.*期望' "$test_dir/diagnostics"
+    assert grep -q 检测项目 "$test_dir/diagnostics"
+)

@@ -12,6 +12,10 @@ source <(sed -e '/^main "\$@"$/d' \
     -e "s|/opt/proxy-manager|$test_dir/state|g" -e "s|/run/|$test_dir/run/|g" \
     "$repo_dir/vps-mgr.sh")
 mkdir -p "$SNELL_CONFIG_DIR" "$(dirname "$SNELL_BIN")" "$WORK_DIR" "$test_dir/run"
+mkdir -p "$(dirname "$SNELL_SERVICE_FILE")"
+# The production generator is sourced above, then stubbed for subsequent downloads.
+# shellcheck disable=SC2218
+create_snell_template_service
 : > "$test_dir/calls"
 : > "$test_dir/forbidden"
 

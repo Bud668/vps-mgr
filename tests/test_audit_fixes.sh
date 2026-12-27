@@ -68,6 +68,23 @@ assert test "$before" = "$(sha256sum "$QUOTA_CONFIG" "$QUOTA_DATA")"
     reject quota_set_port <<< $'24080\ntest\n100G\n2026-02-30'
 )
 
+# A failed counter install must not commit the requested expiry; editing must respect timer opt-out.
+(
+    quota_init() { :; }
+    quota_add_counting_rules() { return 1; }
+    reject quota_set_port <<< $'24080\nchanged\n100G\n2030-12-31'
+    assert test "$before" = "$(sha256sum "$QUOTA_CONFIG" "$QUOTA_DATA")"
+    quota_add_counting_rules() { :; }
+    systemctl() { return 1; }
+    install_quota_services() { touch "$test_dir/restarted"; }
+    touch "$QUOTA_DIR/.timer_disabled"
+    quota_set_port <<< $'24080\nchanged\n100G\n2030-12-31'
+    quota_set_port <<< $'24080\n\n\n-'
+    assert grep -q '^24080|changed|107374182400|-|0$' "$QUOTA_CONFIG"
+    assert test ! -e "$test_dir/restarted"
+    unlink "$QUOTA_DIR/.timer_disabled"
+)
+
 # 2: each manual delete/uninstall entry point clears only its own quota state.
 seed_quota() {
     printf '24080|remove|100|-|0\n24081|keep|200|-|0\n' > "$QUOTA_CONFIG"
@@ -122,12 +139,35 @@ for operation in snell_delete snell_uninstall realm_delete realm_uninstall sbx_r
 )
 mkdir -p "$SNELL_CONFIG_DIR" "$REALM_CONFIG_DIR" "$SBX_ST" "$SBX_ETC"
 done
+# Automatic expiry and removing single-protocol nodes must preserve unrelated openings.
+(
+    seed_quota
+    create_snell_template_service
+    printf '# vps-mgr: firewall=tcp\nlisten = 0.0.0.0:24080\n' > "$SNELL_CONFIG_DIR/snell-24080.conf"
+    _quota_auto_delete 24080 remove
+    assert_forgotten
+    assert grep -qx 'element delete tcp_ports 24080' "$test_dir/calls"
+    reject grep -qx 'close 24080' "$test_dir/calls"
+    assert test "$(grep -cx 'uncount 24080' "$test_dir/calls")" = 1
+    for proto in hy2 socks; do
+        seed_quota
+        touch "$SBX_ST/$proto-24080.env"
+        _sbx_socks_fw_clear() { record "clear-socks $1"; }
+        sbx_render() { :; }
+        _sbx_remove_port "$proto" 24080
+        assert_forgotten
+        reject grep -qx 'close 24080' "$test_dir/calls"
+        if [[ $proto == hy2 ]]; then assert grep -qx 'element delete udp_ports 24080' "$test_dir/calls"
+        else assert grep -qx 'clear-socks 24080' "$test_dir/calls"; fi
+    done
+)
 # A failed automatic Realm restart must not unpause/forget an expired port.
 (
     seed_quota
     printf '{"endpoints":[{"listen":"0.0.0.0:24080","remote":"192.0.2.1:443"}]}' > "$REALM_CONFIG_FILE"
     printf '{"24080":{}}' > "$REALM_META_FILE"
     before=$(sha256sum "$QUOTA_CONFIG" "$QUOTA_DATA" "$REALM_CONFIG_FILE" "$REALM_META_FILE")
+    create_realm_service_file
     _realm_safe_restart() { return 1; }
     manage_services() { :; }
     reject _quota_auto_delete 24080 test
