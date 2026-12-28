@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Debian%20%2F%20Ubuntu-blue)
 ![Shell](https://img.shields.io/badge/shell-bash-lightgrey)
-![Version](https://img.shields.io/badge/version-v2.0.8-green)
+![Version](https://img.shields.io/badge/version-v2.0.9-green)
 
-当前正式版：**v2.0.8**。版本改动记录见 [GitHub Releases](https://github.com/Bud668/vps-mgr/releases)，本页介绍功能和使用方法。
+当前正式版：**v2.0.9**。版本改动记录见 [GitHub Releases](https://github.com/Bud668/vps-mgr/releases)，本页介绍功能和使用方法。
 
 ## 功能与特点
 
@@ -57,7 +57,7 @@
 在新系统的 SSH 终端中完整复制下面这一条命令。它会在缺少 curl 时先安装依赖，再下载固定正式版并检查脚本语法：
 
 ~~~bash
-(command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; }) && curl -fL --connect-timeout 10 --max-time 120 https://raw.githubusercontent.com/Bud668/vps-mgr/v2.0.8/vps-mgr.sh -o vps-mgr.sh && bash -n vps-mgr.sh && chmod 700 vps-mgr.sh && ./vps-mgr.sh
+(command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; }) && curl -fL --connect-timeout 10 --max-time 120 https://raw.githubusercontent.com/Bud668/vps-mgr/v2.0.9/vps-mgr.sh -o vps-mgr.sh && bash -n vps-mgr.sh && chmod 700 vps-mgr.sh && ./vps-mgr.sh
 ~~~
 
 安装后保留脚本的原路径，防火墙和定时任务会引用它。以后回到这个目录执行：
@@ -345,6 +345,10 @@ sysctl net.ipv4.tcp_congestion_control
 服务器上可能有其他项目安装的 Realm、Snell 或 sing-box。脚本会核对本机的 systemd 单元及启动命令。未托管的程序会被排除在批量启停、更新提醒、更新和卸载之外。手动改过启动命令的单元也可能显示未托管。
 
 Realm 只剩程序时，菜单 8 提供安装入口。覆盖前请先确认其他服务是否共用该程序。遇到其他项目创建的同名服务，脚本会停止安装。看到服务丢失或配置缺失时，请先备份并检查 `/etc/realm`。若主配置缺失且仍有备份或元数据，脚本会停止安装。核对 `config.json.good` 或其他备份，恢复 `config.json` 后再继续。
+
+### Realm 显示已停止（无转发规则）
+
+没有规则时 Realm 会正常退出。首次安装可直接按向导添加规则，也可稍后从 **8 → 2** 手动输入目标，或从 **10** 粘贴分享链接，再用 **11** 应用。删除最后一条规则后，选择 **11** 会停止原有转发。旧版服务若因空规则反复启动，更新脚本后选择 **11** 一次即可修复开机时的重启策略。
 
 ### Realm 修改后为什么没有生效
 

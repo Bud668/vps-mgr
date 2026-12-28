@@ -137,8 +137,9 @@ done <<'CASES'
 2.0.0|v2.1.0|mismatch|mismatch|2.1.1|
 2.0.0|v2.1.0|invalid|invalid||
 2.0.0|v2.1.0|backup_fail|backup_fail||
-2.0.7|v2.0.8|update|update||
-2.0.7|v2.0.8|replace_fail|replace_fail||
+2.0.7|v2.0.9|update|update||
+2.0.8|v2.0.9|update|update||
+2.0.7|v2.0.9|replace_fail|replace_fail||
 CASES
 
 # The real menu switch is explicit and persistent, independent of daily reminders.

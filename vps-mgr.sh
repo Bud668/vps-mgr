@@ -17,7 +17,7 @@ readonly SNELL_BETA_VERSION="v6.0.0"
 # SECTION 1: 全局常量
 # ==============================================================================
 
-readonly SCRIPT_VERSION="2.0.8"
+readonly SCRIPT_VERSION="2.0.9"
 readonly SELF_REPO="Bud668/vps-mgr"
 readonly TZ_DEFAULT="Asia/Shanghai"
 readonly WORK_DIR="/opt/proxy-manager"
@@ -4525,7 +4525,11 @@ check_service_status() {
     if systemctl is-active --quiet "${service_name}.service"; then
         printf '%b' "${C_GREEN}运行中${C_RESET}"
     elif systemctl is-enabled --quiet "${service_name}.service"; then
-        printf '%b' "${C_YELLOW}已停止${C_RESET}"
+        if [[ $service_name == realm ]] && _realm_empty; then
+            printf '%b' "${C_YELLOW}已停止 (无转发规则)${C_RESET}"
+        else
+            printf '%b' "${C_YELLOW}已停止${C_RESET}"
+        fi
     else
         printf '%b' "${C_RED}已禁用${C_RESET}"
     fi
@@ -5336,6 +5340,19 @@ _realm_config_stale() {
     [[ -n "$_svc" && "$_cfg" -gt "$_svc" ]]
 }
 
+_realm_empty() { jq -e '.endpoints == []' "$REALM_CONFIG_FILE" >/dev/null 2>&1; }
+
+# Realm 在没有规则时正常退出。应用空配置要停止旧转发，回退到空配置也一样。
+_realm_sync_service() {
+    if _realm_empty; then
+        systemctl stop realm.service || return 1
+        msg_info "Realm 无转发规则，服务已停止。可在菜单 8 或 10 添加规则"
+    else
+        systemctl "$1" realm.service && sleep 1 && systemctl is-active --quiet realm.service || return 1
+        msg_success "Realm 服务运行中"
+    fi
+}
+
 _realm_safe_restart() { _state_locked _realm_apply "${1:-restart}"; }
 _realm_apply() {
     local action=$1 good="$REALM_CONFIG_FILE.good" tmp
@@ -5344,16 +5361,19 @@ _realm_apply() {
         msg_info "Realm 已运行，如需应用新配置请使用重启"; return 0
     fi
     validate_realm_config "$REALM_CONFIG_FILE" || { msg_error "Realm 配置校验失败，未重启服务"; return 1; }
-    if systemctl "$action" realm.service && sleep 1 && systemctl is-active --quiet realm.service; then
+    # 旧单元开机时会反复拉起空配置。只改本脚本曾写入的那一行。
+    if _realm_empty && grep -Fxq Restart=always "$REALM_SERVICE_FILE"; then
+        sed -i 's/^Restart=always$/Restart=on-failure/' "$REALM_SERVICE_FILE" &&
+            systemctl daemon-reload || { msg_error "Realm 服务重启策略更新失败"; return 1; }
+    fi
+    if _realm_sync_service "$action"; then
         tmp=$(mktemp "$good.XXXXXX") && cp -p "$REALM_CONFIG_FILE" "$tmp" && mv -fT "$tmp" "$good" || {
-            rm -f -- "$tmp"; msg_error "Realm 已启动，但保存新备份失败"; return 1
+            rm -f -- "$tmp"; msg_error "Realm 配置已应用，但保存新备份失败"; return 1
         }
-        msg_success "Realm 服务运行中"
         return 0
     fi
     if [[ -f $good ]] && validate_realm_config "$good"; then
-        cp -p "$good" "$REALM_CONFIG_FILE" && systemctl restart realm.service &&
-            sleep 1 && systemctl is-active --quiet realm.service || msg_error "Realm 恢复失败，请检查日志"
+        cp -p "$good" "$REALM_CONFIG_FILE" && _realm_sync_service restart || msg_error "Realm 恢复失败，请检查日志"
     fi
     msg_error "Realm 未能应用新配置"; return 1
 }
@@ -5827,7 +5847,7 @@ User=${REALM_USER}
 Group=${REALM_USER}
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart="${REALM_BIN}" -c "${REALM_CONFIG_FILE}"
-Restart=always
+Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
 LimitNOFILE=262144

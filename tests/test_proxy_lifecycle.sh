@@ -45,6 +45,26 @@ create_realm_service_file
 assert grep -q 已禁用 <<< "$(check_service_status realm "$REALM_BIN")"
 touch "$test_dir/enabled"
 assert grep -q 已停止 <<< "$(check_service_status realm "$REALM_BIN")"
+(
+    # Realm 2.9.6 exits zero with no endpoints. Installation must still reach the rule prompt.
+    _fw_ensure() { :; }
+    get_latest_github_release() { echo v2.9.6; }
+    install_service() { :; }
+    install_realm <<< 0 > "$test_dir/empty-install"
+    assert grep -q 是否立即添加转发规则 "$test_dir/empty-install"
+    assert grep -Fxq Restart=on-failure "$REALM_SERVICE_FILE"
+    assert grep -q 无转发规则 <<< "$(check_service_status realm "$REALM_BIN")"
+    reject grep -Eq '^(start|restart) realm' "$test_dir/actions"
+    : > "$test_dir/actions"
+    # Applying an empty configuration repairs an old unit for subsequent boots.
+    sed -i 's/^Restart=on-failure$/Restart=always/' "$REALM_SERVICE_FILE"
+    sed -i '/^RestartSec=/a LimitCORE=0' "$REALM_SERVICE_FILE"
+    manage_services restart realm
+    assert grep -Fxq Restart=on-failure "$REALM_SERVICE_FILE"
+    assert grep -Fxq LimitCORE=0 "$REALM_SERVICE_FILE"
+    assert grep -Fxq daemon-reload "$test_dir/actions"
+    : > "$test_dir/actions"
+)
 touch "$test_dir/active"
 assert grep -q 运行中 <<< "$(check_service_status realm "$REALM_BIN")"
 # A local override can replace the executable even when the base unit is unchanged.
@@ -104,9 +124,10 @@ reject manage_services restart realm
 assert test ! -s "$test_dir/actions"
 echo '{"endpoints":[{"listen":"0.0.0.0:20001","remote":"host:80"}]}' > "$REALM_CONFIG_FILE"
 (
+    echo '{"endpoints":[{"listen":"0.0.0.0:20002","remote":"host:80"}]}' > "$REALM_CONFIG_FILE.good"
     systemctl() {
         case $1 in
-            restart) echo restart >> "$test_dir/actions"; grep -q '"endpoints":\[\]' "$REALM_CONFIG_FILE" ;;
+            restart) echo restart >> "$test_dir/actions"; grep -q ':20002"' "$REALM_CONFIG_FILE" ;;
             is-active) return 0 ;;
             *) return 99 ;;
         esac
@@ -116,9 +137,26 @@ echo '{"endpoints":[{"listen":"0.0.0.0:20001","remote":"host:80"}]}' > "$REALM_C
     assert test "$(wc -l < "$test_dir/actions")" = 2
 )
 (
+    # Removing the final rule must also retire that rule from automatic rollback.
+    : > "$test_dir/actions"
+    close_firewall_port() { :; }
+    _quota_forget() { :; }
+    _realm_remove_ports --restart 20002
+    assert grep -Fxq 'stop realm.service' "$test_dir/actions"
+    assert jq -e '.endpoints == []' "$REALM_CONFIG_FILE"
+    assert cmp "$REALM_CONFIG_FILE" "$REALM_CONFIG_FILE.good"
+    : > "$test_dir/actions"
+    echo '{"endpoints":[{"listen":"0.0.0.0:20003","remote":"host:80"}]}' > "$REALM_CONFIG_FILE"
+    fail_action=restart
+    reject manage_services restart realm
+    assert test "$(cat "$test_dir/actions")" = $'restart realm.service\nstop realm.service'
+    assert jq -e '.endpoints == []' "$REALM_CONFIG_FILE"
+)
+(
     _fw_ensure() { :; }
     get_latest_github_release() { echo v2.9.6; }
     install_service() { :; }
+    echo '{"endpoints":[{"listen":"0.0.0.0:20003","remote":"host:80"}]}' > "$REALM_CONFIG_FILE"
     for fail_action in daemon-reload enable start; do
         : > "$test_dir/actions"
         unlink "$test_dir/active" 2>/dev/null || :
